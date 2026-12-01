@@ -3,7 +3,8 @@ import skill from '../../../skills/cargo-gc/SKILL.md?raw';
 
 export const SITE = 'https://cargo-gc.leostera.dev';
 export const REPO = 'https://github.com/leostera/cargo-gc';
-export const installCommand = `cargo install --git ${REPO} --locked`;
+export const installCommand = 'cargo install cargo-gc --locked';
+export const mainInstall = `cargo install --git ${REPO} --locked`;
 export const brewTap = `brew tap leostera/cargo-gc ${REPO}`;
 export const brewInstall = 'brew install leostera/cargo-gc/cargo-gc';
 export const scoopBucket = `scoop bucket add cargo-gc ${REPO}`;
@@ -25,7 +26,7 @@ You are setting cargo-gc up for the person you work with. Make the smallest chan
 
 ## Check
 
-Run \`cargo gc --version\`. If it prints \`cargo-gc 0.1\` or newer, skip to Set up.
+Run \`cargo gc --version\`. If it prints \`cargo-gc 0.2\` or newer, skip to Set up.
 
 ## Install
 
@@ -45,12 +46,14 @@ ${scoopInstall}
 cargo gc --version
 \`\`\`
 
-Anywhere with Rust 1.89 or newer, building the latest main with Cargo:
+Anywhere with Rust 1.89 or newer, from crates.io:
 
 \`\`\`sh
 ${installCommand}
 cargo gc --version
 \`\`\`
+
+To build the latest main instead, run \`${mainInstall}\`.
 
 To upgrade, run \`brew upgrade leostera/cargo-gc/cargo-gc\`, \`scoop update cargo-gc\`, or the Cargo command again with \`--force\`. Keep only one installed, so they do not shadow each other on PATH.
 

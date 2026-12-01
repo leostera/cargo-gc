@@ -19,7 +19,9 @@ Read AGENTS.md, .github/workflows/{ci,release}.yml and scripts/ before acting.
   on, never patch versions; Cargo.toml holds `X.Y.0`, and `cargo-gc --version` prints `X.Y`.
 - Work in the real main clone (`~/Developer/github.com/leostera/cargo-gc/main`), clean and
   equal to fresh origin/main. Ship what is on main; do not invent fixes.
-- `gh release list` and `git tag -l` must not have the tag yet. crates.io is not a release channel yet.
+- `gh release list` and `git tag -l` must not have the tag yet. crates.io's latest version
+  must be below the new one. 0.3.0 is taken (published by mistake and yanked), so the release
+  after 0.2 is 0.4.
 - The `release` environment on GitHub must still require a reviewer.
 
 ## 2. Prepare
@@ -90,14 +92,23 @@ the latest stable release, and that its tag is the commit you tested.
 - The bot's commit does not start CI (a push with the workflow's token never does): the next
   push to main runs it on the new formula and manifest, and the site's tests check them.
 
-## 8. Deploy the website
+## 8. Publish to crates.io
+
+The release workflow does not publish there. From a clean checkout of the tag (the bot's
+commit after it changes only the formula and the manifest), run `cargo publish -p cargo-gc`,
+then check that `cargo search cargo-gc --limit 1` shows the new version and
+`cargo owner --list cargo-gc` shows leostera. A published version can be yanked, never
+replaced or reused.
+
+## 9. Deploy the website
 
 From clean, synced main only: `bun run --cwd sites/cargo-gc.leostera.dev deploy`. The
 config pins the leostera account and the `cargo-gc-site` Worker on cargo-gc.leostera.dev.
 Check that `/` returns the page and `/llms.txt` the onboarding for the new version.
 
-## 9. Report
+## 10. Report
 
 Report each channel as done or not: tag, GitHub release and checksums, Homebrew, Scoop,
-website, with the CI and release run IDs and the archive hashes. If a step fails, keep the
-first failure and diagnose it; finish the remaining steps without recreating the release.
+crates.io, website, with the CI and release run IDs and the archive hashes. If a step fails,
+keep the first failure and diagnose it; finish the remaining steps without recreating the
+release.

@@ -21,7 +21,7 @@ import {
 } from '../src/growth.ts';
 import { description, TAGLINE } from '../src/landing.ts';
 import { favicon } from '../src/mark.ts';
-import { brewInstall, brewTap, installCommand, onboardPrompt, RELEASES, scoopBucket, scoopInstall } from '../src/onboarding.ts';
+import { brewInstall, brewTap, installCommand, mainInstall, onboardPrompt, RELEASES, scoopBucket, scoopInstall } from '../src/onboarding.ts';
 import { handle } from '../src/worker.ts';
 
 const repoFile = (path: string) => readFile(new URL(`../../../${path}`, import.meta.url), 'utf8');
@@ -39,7 +39,8 @@ test('the page onboards an agent from llms.txt and copies a real install command
   expect(page).toContain('<h1 id="title">cargo-gc</h1>');
   expect(onboardPrompt).toContain('https://cargo-gc.leostera.dev/llms.txt');
   expect(page).toContain(`data-copy="${onboardPrompt}"`);
-  expect(installCommand).toBe('cargo install --git https://github.com/leostera/cargo-gc --locked');
+  expect(installCommand).toBe('cargo install cargo-gc --locked');
+  expect(mainInstall).toBe('cargo install --git https://github.com/leostera/cargo-gc --locked');
   expect(page).toContain(`data-copy="${installCommand}"`);
   for (const agent of ['claude', 'codex', 'opencode', 'pi']) expect(page).toContain(`/logos/${agent}.svg`);
   // The page's script and styles are files, as the content security policy requires.
@@ -268,7 +269,7 @@ test('the README and llms.txt install with what Formula/cargo-gc.rb and bucket/c
   const formula = await repoFile('Formula/cargo-gc.rb');
   const manifest = JSON.parse(await repoFile('bucket/cargo-gc.json'));
   for (const text of [readme, llms]) {
-    for (const command of [brewTap, brewInstall, scoopBucket, scoopInstall, installCommand]) expect(text).toContain(command);
+    for (const command of [brewTap, brewInstall, scoopBucket, scoopInstall, installCommand, mainInstall]) expect(text).toContain(command);
     expect(text).toContain(RELEASES);
   }
   // --HEAD is right only while the formula has no stable release to install.

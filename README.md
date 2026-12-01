@@ -33,11 +33,14 @@ scoop bucket add cargo-gc https://github.com/leostera/cargo-gc
 scoop install cargo-gc/cargo-gc
 ```
 
-Anywhere with Rust 1.89 or newer, building the latest main with Cargo:
+Anywhere with Rust 1.89 or newer, from [crates.io](https://crates.io/crates/cargo-gc):
 
 ```sh
-cargo install --git https://github.com/leostera/cargo-gc --locked
+cargo install cargo-gc --locked
 ```
+
+To build the latest main instead, run
+`cargo install --git https://github.com/leostera/cargo-gc --locked`.
 
 Release archives with SHA-256 sums are on the
 [releases page](https://github.com/leostera/cargo-gc/releases).
