@@ -8,20 +8,22 @@
 //! `cargo test` start see a pipe for stderr.
 
 use std::env;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::os::windows::io::AsRawHandle;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleCtrlHandler, SetConsoleMode,
 };
 
+use super::Spawned;
+
 /// The exit status of a process ended by Ctrl-C or Ctrl-Break: `STATUS_CONTROL_C_EXIT`.
 const CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
 
 /// Spawns `command` with a stderr cargo-gc reads from the returned reader.
-pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<(Child, Box<dyn Read + Send>)> {
+pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<Spawned> {
     if io::stderr().is_terminal() && forwards_colors() {
         set_unless_configured(&mut command, "CARGO_TERM_COLOR", "always".into());
         if let Some(width) = console_width() {
@@ -32,7 +34,7 @@ pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<(Child, Box<dy
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let pipe = child.stderr.take().expect("stderr is piped");
-    Ok((child, Box::new(pipe)))
+    Ok(Spawned { child, stderr: Box::new(pipe) })
 }
 
 /// Sets `key` for Cargo, unless the person already chose a value.

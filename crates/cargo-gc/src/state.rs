@@ -131,19 +131,32 @@ fn is_true(value: &bool) -> bool {
 #[derive(Debug)]
 pub struct Unreadable(pub String);
 
+/// A state read from its file, and why the saved one was not used, if it was not.
+#[derive(Debug)]
+pub struct Loaded {
+    pub state: State,
+    pub unreadable: Option<Unreadable>,
+}
+
+impl Loaded {
+    fn fresh(unreadable: Option<Unreadable>) -> Self {
+        Loaded { state: State::default(), unreadable }
+    }
+}
+
 impl State {
     /// Reads the state at `path`. A missing file is an empty state; an unreadable one is an
     /// empty state and the reason.
-    pub fn load(path: &Path) -> (State, Option<Unreadable>) {
+    pub fn load(path: &Path) -> Loaded {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return (State::default(), None),
-            Err(err) => return (State::default(), Some(Unreadable(err.to_string()))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Loaded::fresh(None),
+            Err(err) => return Loaded::fresh(Some(Unreadable(err.to_string()))),
         };
         match serde_json::from_slice::<StateFile>(&bytes) {
-            Ok(file) if file.version == FORMAT_VERSION => (State::from_file(file), None),
-            Ok(file) => (State::default(), Some(Unreadable(format!("unknown format version {}", file.version)))),
-            Err(err) => (State::default(), Some(Unreadable(err.to_string()))),
+            Ok(file) if file.version == FORMAT_VERSION => Loaded { state: State::from_file(file), unreadable: None },
+            Ok(file) => Loaded::fresh(Some(Unreadable(format!("unknown format version {}", file.version)))),
+            Err(err) => Loaded::fresh(Some(Unreadable(err.to_string()))),
         }
     }
 
@@ -262,8 +275,8 @@ mod tests {
         state.observed_at = Some(UNIX_EPOCH + Duration::from_nanos(123));
         state.save(&path).unwrap();
 
-        let (loaded, problem) = State::load(&path);
-        assert!(problem.is_none());
+        let Loaded { state: loaded, unreadable } = State::load(&path);
+        assert!(unreadable.is_none());
         assert_eq!(loaded.store, state.store);
         assert_eq!(loaded.sizes, state.sizes);
         assert_eq!(loaded.observed_at, state.observed_at);
@@ -273,11 +286,11 @@ mod tests {
     fn unreadable_state_starts_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        assert!(State::load(&path).1.is_none());
+        assert!(State::load(&path).unreadable.is_none());
         for content in ["{", "{\"version\":99,\"generation\":1,\"observed_at_ns\":null,\"artifacts\":[]}", "[]"] {
             fs::write(&path, content).unwrap();
-            let (state, problem) = State::load(&path);
-            assert!(problem.is_some(), "{content}");
+            let Loaded { state, unreadable } = State::load(&path);
+            assert!(unreadable.is_some(), "{content}");
             assert_eq!(state.store.generation(), Generation::default());
         }
         // A record with an invalid unit hash is not trusted either.
@@ -286,7 +299,7 @@ mod tests {
             r#"{"version":1,"generation":1,"observed_at_ns":null,"artifacts":[{"artifact":{"unit":{"layout":"split","package":"x","hash":"../../etc"}},"stamp":1}]}"#,
         )
         .unwrap();
-        assert!(State::load(&path).1.is_some());
+        assert!(State::load(&path).unreadable.is_some());
     }
 
     #[test]

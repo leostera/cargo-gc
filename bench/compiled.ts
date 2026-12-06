@@ -12,22 +12,30 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+/** Code-unit order, the same on every machine, unlike `localeCompare`. */
+const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** What the first group of each match captured. */
+function captured(matches: IterableIterator<RegExpMatchArray>): string[] {
+  return [...matches].flatMap((match) => (match[1] === undefined ? [] : [match[1]]));
+}
+
 /** The `<name> v<version>` of every `Compiling` line, sorted; colors and progress bars removed. */
 export function compiled(log: string): string[] {
   const text = log.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
-  return [...text.matchAll(/Compiling (\S+ v\S+)/g)].map((m) => m[1]!).sort();
+  return captured(text.matchAll(/Compiling (\S+ v\S+)/g)).sort(byCodeUnit);
 }
 
 /** cargo-gc's warnings in a log, colors removed: `warning: cargo-gc: ...` lines. */
 export function warnings(log: string): string[] {
   const text = log.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
-  return [...text.matchAll(/^warning: cargo-gc: (.*)$/gm)].map((m) => m[1]!);
+  return captured(text.matchAll(/^warning: cargo-gc: (.*)$/gm));
 }
 
 function main() {
   const dir = Bun.argv[2];
   if (!dir) throw new Error("usage: bun bench/compiled.ts <logs dir>");
-  const steps = [...new Set(readdirSync(dir).map((file) => file.slice(0, 3)))].sort();
+  const steps = [...new Set(readdirSync(dir).map((file) => file.slice(0, 3)))].sort(byCodeUnit);
   let total = 0;
   const differ: string[] = [];
   const warnedSteps: string[] = [];
@@ -48,7 +56,7 @@ function main() {
   console.log(
     `${steps.length} steps, ${total} crates compiled plain, ${differ.length} steps differ, cargo gc warned at ${warnedSteps.length}`,
   );
-  process.exit(differ.length === 0 && warnedSteps.length === 0 ? 0 : 1);
+  process.exitCode = differ.length === 0 && warnedSteps.length === 0 ? 0 : 1;
 }
 
 if (import.meta.main) main();

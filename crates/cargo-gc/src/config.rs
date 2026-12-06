@@ -27,6 +27,14 @@ pub struct Found {
     pub unknown: Vec<String>,
 }
 
+/// What one config file's `gc` table sets.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GcTable {
+    settings: RetentionSettings,
+    /// Keys in it that cargo-gc does not know, as `gc.<key>`.
+    unknown: Vec<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// A file could not be read, or is not TOML. Cargo reports it too.
@@ -70,20 +78,20 @@ pub fn read(files: &[PathBuf]) -> Result<Found, Error> {
     let mut found = Found::default();
     for file in files {
         let text = fs::read_to_string(file).map_err(|err| Error::Unreadable(format!("{}: {err}", file.display())))?;
-        let (settings, unknown) = parse(&text).map_err(|err| match err {
+        let table = parse(&text).map_err(|err| match err {
             Error::Unreadable(message) => Error::Unreadable(format!("{}: {message}", file.display())),
             Error::Invalid(message) => Error::Invalid(format!("{}: {message}", file.display())),
         })?;
-        found.settings = found.settings.or(settings);
-        found.unknown.extend(unknown.into_iter().map(|key| format!("{key} in {}", file.display())));
+        found.settings = found.settings.or(table.settings);
+        found.unknown.extend(table.unknown.into_iter().map(|key| format!("{key} in {}", file.display())));
     }
     Ok(found)
 }
 
 /// The `gc` settings in one config file, and the `gc` keys it has that cargo-gc does not know.
-fn parse(text: &str) -> Result<(RetentionSettings, Vec<String>), Error> {
+fn parse(text: &str) -> Result<GcTable, Error> {
     let table: toml::Table = text.parse().map_err(|err: toml::de::Error| Error::Unreadable(err.to_string()))?;
-    let Some(gc) = table.get("gc") else { return Ok((RetentionSettings::default(), Vec::new())) };
+    let Some(gc) = table.get("gc") else { return Ok(GcTable::default()) };
     let Some(gc) = gc.as_table() else { return Err(Error::Invalid("gc is a table, like [gc]".to_owned())) };
     let mut settings = RetentionSettings::default();
     let mut unknown = Vec::new();
@@ -95,7 +103,7 @@ fn parse(text: &str) -> Result<(RetentionSettings, Vec<String>), Error> {
             _ => unknown.push(format!("gc.{key}")),
         }
     }
-    Ok((settings, unknown))
+    Ok(GcTable { settings, unknown })
 }
 
 fn keep(value: &toml::Value) -> Result<NonZeroU64, Error> {
@@ -109,7 +117,13 @@ fn max_size(value: &toml::Value) -> Result<u64, Error> {
         toml::Value::String(text) => parse_size(text).map_err(|err| Error::Invalid(format!("gc.max-size: {err}"))),
         toml::Value::Integer(bytes) => u64::try_from(*bytes)
             .map_err(|_| Error::Invalid(format!("gc.max-size takes a size, like \"20G\", not {bytes}"))),
-        _ => Err(Error::Invalid(format!("gc.max-size takes a size, like \"20G\", not {}", shown(value)))),
+        toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_)
+        | toml::Value::Array(_)
+        | toml::Value::Table(_) => {
+            Err(Error::Invalid(format!("gc.max-size takes a size, like \"20G\", not {}", shown(value))))
+        }
     }
 }
 
@@ -118,7 +132,11 @@ fn shown(value: &toml::Value) -> String {
     match value {
         toml::Value::Integer(n) => n.to_string(),
         toml::Value::String(text) => format!("{text:?}"),
-        other => format!(
+        other @ (toml::Value::Float(_)
+        | toml::Value::Boolean(_)
+        | toml::Value::Datetime(_)
+        | toml::Value::Array(_)
+        | toml::Value::Table(_)) => format!(
             "a{} {}",
             if other.type_str().starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" },
             other.type_str()
@@ -175,14 +193,14 @@ mod tests {
 
     #[test]
     fn sizes_are_text_or_bytes_and_cargo_keeps_its_auto_table() {
-        let parsed = |text: &str| parse(text).map(|(settings, _)| settings);
+        let parsed = |text: &str| parse(text).map(|table| table.settings);
         assert_eq!(parsed("[gc]\nmax-size = \"2GiB\"\n"), Ok(settings(None, Some(2 << 30))));
         assert_eq!(parsed("[gc]\nmax-size = 4096\n"), Ok(settings(None, Some(4096))));
         assert_eq!(
             parse("[gc.auto]\nfrequency = \"1 day\"\n[build]\njobs = 4\n"),
-            Ok((settings(None, None), Vec::new()))
+            Ok(GcTable { settings: settings(None, None), unknown: Vec::new() })
         );
-        assert_eq!(parse("[gc]\nmax_size = \"2G\"\n").unwrap().1, ["gc.max_size"]);
+        assert_eq!(parse("[gc]\nmax_size = \"2G\"\n").unwrap().unknown, ["gc.max_size"]);
     }
 
     #[test]

@@ -136,8 +136,8 @@ impl<K: Ord + Clone> Store<K> {
         self.generation
     }
 
-    fn stamps(&self) -> impl Iterator<Item = (&K, Generation)> {
-        self.stamps.iter().map(|(key, stamp)| (key, *stamp))
+    fn stamps(&self) -> impl Iterator<Item = Stamped<'_, K>> {
+        self.stamps.iter().map(|(key, stamp)| Stamped { key, stamp: *stamp })
     }
 
     pub fn stamp(&self, key: &K) -> Option<Generation> {
@@ -178,19 +178,19 @@ impl<K: Ord + Clone> Store<K> {
     /// when there is a size cap.
     pub fn plan(&self, retention: Retention, size_of: impl Fn(&K) -> u64) -> Vec<K> {
         let current = self.generation;
-        let mut by_age: Vec<(&K, Generation)> = self.stamps().collect();
-        by_age.sort_by_key(|(_, stamp)| *stamp);
+        let mut by_age: Vec<Stamped<K>> = self.stamps().collect();
+        by_age.sort_by_key(|stamped| stamped.stamp);
 
         // Adopted artifacts are stamped older than the current generation, so dropping the
         // unused never drops what the current generation used.
         let drop_unused = retention.drop_unused && current > Generation::default();
-        let (mut remove, kept): (Vec<_>, Vec<_>) = by_age.into_iter().partition(|(key, stamp)| {
+        let (mut remove, kept): (Vec<_>, Vec<_>) = by_age.into_iter().partition(|Stamped { key, stamp }| {
             current.since(*stamp) >= retention.keep.get() || (drop_unused && self.unused.contains(*key))
         });
         if let Some(max_bytes) = retention.max_bytes {
             remove.extend(oldest_generations_over(kept, current, max_bytes, size_of));
         }
-        remove.into_iter().map(|(key, _)| key.clone()).collect()
+        remove.into_iter().map(|stamped| stamped.key.clone()).collect()
     }
 
     /// Forgets artifacts that were removed from disk.
@@ -205,25 +205,31 @@ impl<K: Ord + Clone> Store<K> {
     }
 }
 
+/// An artifact and the generation that last used it.
+struct Stamped<'a, K> {
+    key: &'a K,
+    stamp: Generation,
+}
+
 /// From `kept`, sorted oldest first, the whole generations to drop, oldest first, until the
 /// rest fits in `max_bytes`. The current generation is never dropped.
 fn oldest_generations_over<K>(
-    kept: Vec<(&K, Generation)>,
+    kept: Vec<Stamped<'_, K>>,
     current: Generation,
     max_bytes: u64,
     size_of: impl Fn(&K) -> u64,
-) -> Vec<(&K, Generation)> {
-    let mut total: u64 = kept.iter().map(|(key, _)| size_of(key)).sum();
+) -> Vec<Stamped<'_, K>> {
+    let mut total: u64 = kept.iter().map(|stamped| size_of(stamped.key)).sum();
     let mut dropped = Vec::new();
     let mut rest = kept.into_iter().peekable();
     while total > max_bytes {
-        let Some(&(_, oldest)) = rest.peek() else { break };
+        let Some(oldest) = rest.peek().map(|stamped| stamped.stamp) else { break };
         if oldest >= current {
             break;
         }
-        while let Some((key, stamp)) = rest.next_if(|(_, stamp)| *stamp == oldest) {
-            total = total.saturating_sub(size_of(key));
-            dropped.push((key, stamp));
+        while let Some(stamped) = rest.next_if(|stamped| stamped.stamp == oldest) {
+            total = total.saturating_sub(size_of(stamped.key));
+            dropped.push(stamped);
         }
     }
     dropped
@@ -467,9 +473,9 @@ mod tests {
             let retention =
                 Retention { keep: NonZeroU64::new(1000).unwrap(), max_bytes: Some(max_bytes), drop_unused: false };
             let plan: BTreeSet<u8> = store.plan(retention, size_of).into_iter().collect();
-            let kept: Vec<(&u8, Generation)> = store.stamps().filter(|(key, _)| !plan.contains(key)).collect();
-            let total: u64 = kept.iter().map(|(key, _)| size_of(key)).sum();
-            total <= max_bytes || kept.iter().all(|(_, stamp)| *stamp == store.generation())
+            let kept: Vec<Stamped<u8>> = store.stamps().filter(|stamped| !plan.contains(stamped.key)).collect();
+            let total: u64 = kept.iter().map(|stamped| size_of(stamped.key)).sum();
+            total <= max_bytes || kept.iter().all(|stamped| stamped.stamp == store.generation())
         }
         QuickCheck::new().tests(2000).quickcheck(property as fn(Vec<Run>, u64) -> bool);
     }

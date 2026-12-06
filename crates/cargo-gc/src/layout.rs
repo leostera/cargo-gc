@@ -105,9 +105,23 @@ impl fmt::Display for ArtifactId {
     }
 }
 
+/// The unit a fingerprint file belongs to, and the profile directory it is in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FingerprintOwner {
+    pub profile: PathBuf,
+    pub unit: UnitId,
+}
+
+/// `<package>-<hash>`, split.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PackageHash<'a> {
+    pub package: &'a str,
+    pub hash: UnitHash,
+}
+
 /// Finds the profile directory and unit a fingerprint file belongs to, from the path Cargo
 /// reported for it. Returns `None` for any other shape.
-pub fn unit_of_fingerprint(path: &Path) -> Option<(PathBuf, UnitId)> {
+pub fn unit_of_fingerprint(path: &Path) -> Option<FingerprintOwner> {
     let unit_dir = path.parent()?;
     if unit_dir.file_name()? == "fingerprint" {
         // <profile>/build/<package>/<hash>/fingerprint/<file>
@@ -120,25 +134,25 @@ pub fn unit_of_fingerprint(path: &Path) -> Option<(PathBuf, UnitId)> {
         let hash = UnitHash::parse(hash_dir.file_name()?.to_str()?)?;
         let package = package_dir.file_name()?.to_str()?.to_owned();
         let profile = build_dir.parent()?.to_path_buf();
-        return Some((profile, UnitId { layout: Layout::Split, package, hash }));
+        return Some(FingerprintOwner { profile, unit: UnitId { layout: Layout::Split, package, hash } });
     }
     // <profile>/.fingerprint/<package>-<hash>/<file>
     let fingerprints = unit_dir.parent()?;
     if fingerprints.file_name()? != ".fingerprint" {
         return None;
     }
-    let (package, hash) = split_package_hash(unit_dir.file_name()?.to_str()?)?;
+    let PackageHash { package, hash } = split_package_hash(unit_dir.file_name()?.to_str()?)?;
     let profile = fingerprints.parent()?.to_path_buf();
-    Some((profile, UnitId { layout: Layout::Flat, package: package.to_owned(), hash }))
+    Some(FingerprintOwner { profile, unit: UnitId { layout: Layout::Flat, package: package.to_owned(), hash } })
 }
 
 /// Splits `<package>-<hash>`.
-pub(crate) fn split_package_hash(name: &str) -> Option<(&str, UnitHash)> {
+pub(crate) fn split_package_hash(name: &str) -> Option<PackageHash<'_>> {
     let (package, hash) = name.rsplit_once('-')?;
     if package.is_empty() {
         return None;
     }
-    Some((package, UnitHash::parse(hash)?))
+    Some(PackageHash { package, hash: UnitHash::parse(hash)? })
 }
 
 /// An artifact found on disk: the paths that make it up, and when it last changed.
@@ -202,7 +216,7 @@ fn scan_flat_units(profile: &Path) -> io::Result<Vec<DiskArtifact>> {
         let Some(name) = fingerprint_dir.file_name().and_then(OsStr::to_str).map(str::to_owned) else {
             continue;
         };
-        let Some((package, hash)) = split_package_hash(&name) else { continue };
+        let Some(PackageHash { package, hash }) = split_package_hash(&name) else { continue };
         let mut paths = vec![fingerprint_dir];
         let build_script_dir = profile.join("build").join(&name);
         if build_script_dir.is_dir() {
@@ -357,18 +371,18 @@ mod tests {
         let split = Path::new("/t/debug/build/cr-probe/79e076832f50e6da/fingerprint/bin-cr-probe");
         assert_eq!(
             unit_of_fingerprint(split),
-            Some((
-                PathBuf::from("/t/debug"),
-                UnitId { layout: Layout::Split, package: "cr-probe".into(), hash: hash(HASH_A) }
-            ))
+            Some(FingerprintOwner {
+                profile: PathBuf::from("/t/debug"),
+                unit: UnitId { layout: Layout::Split, package: "cr-probe".into(), hash: hash(HASH_A) }
+            })
         );
         let flat = Path::new("/t/x86_64-unknown-linux-gnu/release/.fingerprint/cr-probe-79e076832f50e6da/lib-x");
         assert_eq!(
             unit_of_fingerprint(flat),
-            Some((
-                PathBuf::from("/t/x86_64-unknown-linux-gnu/release"),
-                UnitId { layout: Layout::Flat, package: "cr-probe".into(), hash: hash(HASH_A) }
-            ))
+            Some(FingerprintOwner {
+                profile: PathBuf::from("/t/x86_64-unknown-linux-gnu/release"),
+                unit: UnitId { layout: Layout::Flat, package: "cr-probe".into(), hash: hash(HASH_A) }
+            })
         );
         for other in [
             "/t/debug/build/cr-probe/not-a-hash/fingerprint/bin-cr-probe",

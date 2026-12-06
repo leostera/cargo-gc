@@ -27,6 +27,26 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 
+/// A spawned Cargo, and the reader its stderr reaches cargo-gc through.
+pub struct Spawned {
+    pub child: Child,
+    pub stderr: Box<dyn Read + Send>,
+}
+
+/// How to run Cargo with `CARGO_LOG`.
+#[derive(Debug, PartialEq, Eq)]
+struct LogSetting {
+    /// Whether the log's lines reach the terminal.
+    echo: Echo,
+    cargo_log: OsString,
+}
+
+/// How Cargo exited, and the fingerprint paths it logged.
+struct Forwarded {
+    status: ExitStatus,
+    units: Vec<LoggedUnit>,
+}
+
 /// What a wrapped Cargo command did.
 pub struct CargoRun {
     pub status: ExitStatus,
@@ -45,32 +65,30 @@ impl CargoRun {
 /// Runs `cargo <args>`.
 pub fn run(args: &[OsString]) -> io::Result<CargoRun> {
     let started_at = SystemTime::now();
-    let (echo, cargo_log) = cargo_log_setting(std::env::var_os("CARGO_LOG"));
+    let LogSetting { echo, cargo_log } = cargo_log_setting(std::env::var_os("CARGO_LOG"));
     let mut command = Command::new(cargo_program(args));
     command.args(args).env("CARGO_LOG", cargo_log);
 
-    let (mut child, stderr) = os::spawn_capturing_stderr(command)?;
+    let Spawned { mut child, stderr } = os::spawn_capturing_stderr(command)?;
     os::outlive_interrupts(child.id());
     let chunks = read_in_background(stderr);
-    let (status, units) = forward_stderr(&mut child, &chunks, echo)?;
+    let Forwarded { status, units } = forward_stderr(&mut child, &chunks, echo)?;
     Ok(CargoRun { status, units, started_at })
 }
 
 /// Exits the way `status` says the command exited: with its code, or by its signal.
-pub fn exit_like(status: ExitStatus) -> ! {
-    os::exit_like(status)
-}
+pub use os::exit_like;
 
 /// The `CARGO_LOG` to run Cargo with, and whether its lines reach the terminal: if the
 /// person set `CARGO_LOG`, they see everything it asks for, and cargo-gc's lines too.
-fn cargo_log_setting(existing: Option<OsString>) -> (Echo, OsString) {
+fn cargo_log_setting(existing: Option<OsString>) -> LogSetting {
     match existing.filter(|value| !value.is_empty()) {
         Some(mut value) => {
             value.push(",");
             value.push(cargo_log::DIRECTIVE);
-            (Echo::Keep, value)
+            LogSetting { echo: Echo::Keep, cargo_log: value }
         }
-        None => (Echo::Strip, OsString::from(cargo_log::DIRECTIVE)),
+        None => LogSetting { echo: Echo::Strip, cargo_log: OsString::from(cargo_log::DIRECTIVE) },
     }
 }
 
@@ -78,10 +96,7 @@ fn cargo_log_setting(existing: Option<OsString>) -> (Echo, OsString) {
 /// `+toolchain`, which only rustup's `cargo` understands.
 fn cargo_program(args: &[OsString]) -> OsString {
     let picks_toolchain = args.first().is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"+"));
-    match std::env::var_os("CARGO") {
-        Some(cargo) if !picks_toolchain => cargo,
-        _ => OsStr::new("cargo").to_owned(),
-    }
+    std::env::var_os("CARGO").filter(|_| !picks_toolchain).unwrap_or_else(|| OsStr::new("cargo").to_owned())
 }
 
 /// Reads `reader` on a thread of its own, sending each chunk as it arrives. The channel
@@ -109,12 +124,8 @@ fn read_in_background(mut reader: Box<dyn Read + Send>) -> Receiver<Vec<u8>> {
 
 /// Forwards Cargo's stderr through the filter until it closes, or until Cargo exited and
 /// nothing more arrives, which a background process that inherited stderr would otherwise
-/// delay forever. Returns how Cargo exited, and the fingerprint paths it logged.
-fn forward_stderr(
-    child: &mut Child,
-    chunks: &Receiver<Vec<u8>>,
-    echo: Echo,
-) -> io::Result<(ExitStatus, Vec<LoggedUnit>)> {
+/// delay forever.
+fn forward_stderr(child: &mut Child, chunks: &Receiver<Vec<u8>>, echo: Echo) -> io::Result<Forwarded> {
     const QUIET_AFTER_EXIT: Duration = Duration::from_millis(100);
     let mut filter = LogFilter::new(echo);
     let mut out = Vec::new();
@@ -140,7 +151,7 @@ fn forward_stderr(
         Some(status) => status,
         None => child.wait()?,
     };
-    Ok((status, filter.units().to_vec()))
+    Ok(Forwarded { status, units: filter.units().to_vec() })
 }
 
 #[cfg(test)]
@@ -149,11 +160,14 @@ mod tests {
 
     #[test]
     fn a_cargo_log_the_person_set_is_kept_and_shown() {
-        let (echo, value) = cargo_log_setting(Some("cargo::ops=trace".into()));
+        let LogSetting { echo, cargo_log } = cargo_log_setting(Some("cargo::ops=trace".into()));
         assert_eq!(echo, Echo::Keep);
-        assert_eq!(value, OsString::from(format!("cargo::ops=trace,{}", cargo_log::DIRECTIVE)));
-        assert_eq!(cargo_log_setting(Some("".into())).0, Echo::Strip);
-        assert_eq!(cargo_log_setting(None), (Echo::Strip, OsString::from(cargo_log::DIRECTIVE)));
+        assert_eq!(cargo_log, OsString::from(format!("cargo::ops=trace,{}", cargo_log::DIRECTIVE)));
+        assert_eq!(cargo_log_setting(Some("".into())).echo, Echo::Strip);
+        assert_eq!(
+            cargo_log_setting(None),
+            LogSetting { echo: Echo::Strip, cargo_log: OsString::from(cargo_log::DIRECTIVE) }
+        );
     }
 
     #[test]

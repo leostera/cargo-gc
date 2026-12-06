@@ -12,7 +12,13 @@ export const TAGLINE = 'Autocompactable ./target dir for cargo projects';
 
 /** The page opens on macOS until site.js finds the visitor's system. */
 const [first] = platforms;
-const saving = (id: string) => largestSaving(platforms.find((p) => p.id === id)!.runs);
+if (!first) throw new Error('there are no systems to show');
+/** A system's largest saving, which the pitch quotes. */
+const saving = (id: string) => {
+  const system = platforms.find((p) => p.id === id);
+  if (!system) throw new Error(`there is no system ${id}`);
+  return largestSaving(system.runs);
+};
 /** The pitch, with the saving as given: a number, or the HTML site.js updates. */
 export const description = (percent: string) =>
   `With cargo-gc, your agents can continuously build your cargo projects and use up to ${percent}% less space on disk. Imagine all the builds you could now run!`;
@@ -48,9 +54,9 @@ export const landing = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f4ee">
-<meta name="description" content="${esc(description(String(saving(first!.id))))}">
+<meta name="description" content="${esc(description(String(saving(first.id))))}">
 <meta property="og:title" content="cargo-gc: ${esc(TAGLINE)}">
-<meta property="og:description" content="${esc(description(String(saving(first!.id))))}">
+<meta property="og:description" content="${esc(description(String(saving(first.id))))}">
 <meta property="og:type" content="website">
 <meta property="og:url" content="${SITE}/">
 <meta property="og:image" content="${SITE}/og.png">
@@ -70,7 +76,7 @@ export const landing = `<!doctype html>
     ${animatedMark(80)}
     <h1 id="title">cargo-gc</h1>
     <p class="tagline">${esc(TAGLINE)}</p>
-    <p class="description">${description(`<span class="saving">${saving(first!.id)}</span>`)}</p>
+    <p class="description">${description(`<span class="saving">${saving(first.id)}</span>`)}</p>
     <div class="onboard-action">
       <button class="onboard" type="button" data-copy="${esc(onboardPrompt)}" data-copied="Setup prompt copied: paste it into your agent">
         <span>Set it up with your agent</span><span class="marks">${AGENTS.map((a) => `<img src="/logos/${a}.svg" width="22" height="22" alt="">`).join('')}</span>

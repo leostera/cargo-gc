@@ -5,16 +5,16 @@
 //! still see a terminal. Otherwise, it is a pipe.
 
 use std::fs::File;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use super::pty;
+use super::{Spawned, pty};
 
 /// Spawns `command` with a stderr cargo-gc reads from the returned reader.
-pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<(Child, Box<dyn Read + Send>)> {
+pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<Spawned> {
     let stderr = io::stderr();
     if stderr.is_terminal() {
         let pty = pty::open_like(stderr.as_fd())?;
@@ -23,12 +23,12 @@ pub fn spawn_capturing_stderr(mut command: Command) -> io::Result<(Child, Box<dy
         // The command holds our copy of the secondary side: close it, so reading ends when
         // Cargo and its children close theirs.
         drop(command);
-        return Ok((child, Box::new(File::from(pty.primary))));
+        return Ok(Spawned { child, stderr: Box::new(File::from(pty.primary)) });
     }
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let pipe = child.stderr.take().expect("stderr is piped");
-    Ok((child, Box::new(pipe)))
+    Ok(Spawned { child, stderr: Box::new(pipe) })
 }
 
 pub fn was_interrupted(status: ExitStatus) -> bool {

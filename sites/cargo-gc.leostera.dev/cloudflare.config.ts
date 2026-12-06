@@ -1,5 +1,6 @@
 import { bindings, defineConfig } from 'cf/config';
 
+import { DOMAIN } from './site.config.ts';
 import * as entrypoint from './src/worker.ts' with { type: 'cf-worker' };
 
 /** The cargo-gc website on cargo-gc.leostera.dev: the page, /llms.txt, and assets. */
@@ -12,7 +13,7 @@ export default defineConfig(({ mode }) => {
       compatibilityDate: '2026-11-15',
       entrypoint,
       assets: { notFoundHandling: 'none', runWorkerFirst: ['/', '/llms.txt'] },
-      domains: local ? [] : ['cargo-gc.leostera.dev'],
+      domains: local ? [] : [DOMAIN],
       workersDev: false,
       previewUrls: false,
       env: { ASSETS: bindings.assets() },

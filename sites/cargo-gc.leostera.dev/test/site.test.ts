@@ -18,21 +18,33 @@ import {
   SHOWN,
   SOURCES,
   staysNearClean,
+  type Growth,
 } from '../src/growth.ts';
 import { description, TAGLINE } from '../src/landing.ts';
 import { favicon } from '../src/mark.ts';
 import { brewInstall, brewTap, installCommand, mainInstall, onboardPrompt, RELEASES, scoopBucket, scoopInstall } from '../src/onboarding.ts';
 import { handle } from '../src/worker.ts';
 
+/** `value`, or a failed test naming what is missing. */
+function present<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) throw new Error(`${what} is missing`);
+  return value;
+}
+/** The worker's answer to a request it serves. */
+const served = (request: Request) => present(handle(request), `the worker's answer to ${request.method} ${request.url}`);
+
 const repoFile = (path: string) => readFile(new URL(`../../../${path}`, import.meta.url), 'utf8');
-const results = JSON.parse(await repoFile(SOURCES[0]!.path));
-const page = await handle(new Request('https://x/'))!.text();
-const [mac] = platforms;
+const firstSource = present(SOURCES[0], 'a published run');
+const results = JSON.parse(await repoFile(firstSource.path));
+const page = await served(new Request('https://x/')).text();
+const mac = present(platforms.find((p) => p.id === 'mac'), 'the macOS runs');
+const macRun = present(mac.runs[0], 'a macOS run');
 /** A system's table, as the page has it. */
-const figure = (id: string) => page.slice(page.indexOf(`<figure class="disk-chart" data-platform="${id}"`)).split('</figure>')[0]!;
+const figure = (id: string) =>
+  present(page.slice(page.indexOf(`<figure class="disk-chart" data-platform="${id}"`)).split('</figure>')[0], `the ${id} table`);
 
 test('the page onboards an agent from llms.txt and copies a real install command', async () => {
-  const response = handle(new Request('https://cargo-gc.leostera.dev/'))!;
+  const response = served(new Request('https://cargo-gc.leostera.dev/'));
   expect(response.headers.get('content-type')).toContain('text/html');
   expect(response.headers.get('content-security-policy')).toContain("script-src 'self'");
   const page = await response.text();
@@ -55,7 +67,10 @@ test('each system has a chart, and every one of its runs is a project, with its 
     expect(projects).toEqual(system.runs.map((run) => run.repo));
     for (const run of system.runs) {
       const { plainBytes, gcBytes } = finalSizes(run);
-      const project = table.slice(table.indexOf(`<a href="${run.repo}">${run.project}</a>`)).split('</section>')[0]!;
+      const project = present(
+        table.slice(table.indexOf(`<a href="${run.repo}">${run.project}</a>`)).split('</section>')[0],
+        `${run.project}'s row`,
+      );
       const percent = saving(run) * 100;
       expect(project).toContain(
         Math.abs(percent) < 0.05
@@ -92,7 +107,7 @@ test('without its script the page shows macOS; the switch says which system each
     );
   }
   expect(page).toContain(`<p class="tagline">${TAGLINE}</p>`);
-  expect(page).toContain(`<p class="description">${description(`<span class="saving">${largestSaving(mac!.runs)}</span>`)}</p>`);
+  expect(page).toContain(`<p class="description">${description(`<span class="saving">${largestSaving(mac.runs)}</span>`)}</p>`);
   expect(description('89')).toBe(
     'With cargo-gc, your agents can continuously build your cargo projects and use up to 89% less space on disk. Imagine all the builds you could now run!',
   );
@@ -109,14 +124,14 @@ test("the README names every run whose target/ did not stay nearer a clean build
 });
 
 test('the headline saving is the largest, rounded down, and a run from another system is refused', () => {
-  const run = (plainBytes: number, gcBytes: number) => ({
-    ...mac!.runs[0]!,
-    points: [{ ...mac!.runs[0]!.points[0]!, plainBytes, gcBytes }],
+  const run = (plainBytes: number, gcBytes: number): Growth => ({
+    ...macRun,
+    points: [{ ...macRun.points[0], plainBytes, gcBytes }],
   });
   expect(largestSaving([run(1000, 432), run(1000, 900)])).toBe(56); // 56.8% never reads as 57%
   expect(largestSaving([])).toBe(0);
-  const first = SOURCES[0]!;
-  expect(() => platformRuns({ ...PLATFORMS[1]!, sources: [first] })).toThrow(
+  const first = firstSource;
+  expect(() => platformRuns({ ...present(PLATFORMS[1], 'the Linux platform'), sources: [first] })).toThrow(
     `${first.path} ran on ${parseGrowth(first.json, first.path).os}, not Linux`,
   );
 });
@@ -143,11 +158,11 @@ test('the favicon is the mark, and the switch has its icons', async () => {
 });
 
 test('bars are relative to plain Cargo, and a run that grew is shown as more, filling its bar', () => {
-  const run = (cleanBytes: number, plainBytes: number, gcBytes: number) => ({
-    ...mac!.runs[0]!,
+  const run = (cleanBytes: number, plainBytes: number, gcBytes: number): Growth => ({
+    ...macRun,
     points: [
-      { ...mac!.runs[0]!.points[0]!, plainBytes: cleanBytes },
-      { ...mac!.runs[0]!.points[0]!, plainBytes, gcBytes },
+      { ...macRun.points[0], plainBytes: cleanBytes },
+      { ...macRun.points[0], plainBytes, gcBytes },
     ],
   });
   const caption = { heading: 'Disk use', note: 'n', href: '/' };
@@ -168,7 +183,7 @@ test('bars are relative to plain Cargo, and a run that grew is shown as more, fi
 });
 
 test('results the page cannot trust are refused, not drawn', () => {
-  const path = SOURCES[0]!.path;
+  const path = firstSource.path;
   expect(() => parseGrowth({ ...results, schemaVersion: 1 }, path)).toThrow('schemaVersion 1');
   expect(() => parseGrowth({ ...results, config: { ...results.config, commits: 'lockfile' } }, path)).toThrow(
     'replays lockfile commits',
@@ -195,11 +210,11 @@ test("the page and the README show each system's largest savings; bench/README l
     for (const run of system.all.filter((run) => !system.runs.includes(run))) expect(saving(run)).toBeLessThanOrEqual(worstShown);
     for (const run of system.all) expect(bench).toContain(`[data](${run.source.replace('bench/', '')})`);
   }
-  expect(platforms.find((p) => p.id === 'mac')!.all.length).toBeGreaterThan(SHOWN);
+  expect(mac.all.length).toBeGreaterThan(SHOWN);
 });
 
 test('runs that one caption cannot describe are refused', () => {
-  const base = mac!.runs[0]!;
+  const base = macRun;
   expect(() => sharedSetup([base, { ...base, source: 'other.json', keep: base.keep + 1 }])).toThrow(
     'other.json was run differently',
   );
@@ -209,7 +224,7 @@ test('runs that one caption cannot describe are refused', () => {
 });
 
 test('a caption with several machines says which projects ran on which', () => {
-  const base = mac!.runs[0]!;
+  const base = macRun;
   const on = (project: string, machine: string, cores: number) => ({ ...base, project, machine, cores });
   const runs = [on('a', 'M4', 12), on('b', 'Ultra', 20), on('c', 'M4', 12), on('d', 'Ultra', 20), on('e', 'M4', 12)];
   expect(machinesOf(runs, false)).toBe('an M4 with 12 CPUs, and b and d on an Ultra with 20 CPUs');
@@ -219,7 +234,7 @@ test('a caption with several machines says which projects ran on which', () => {
 });
 
 test('llms.txt tells an agent how to check, install, set up and use cargo-gc', async () => {
-  const response = handle(new Request('https://x/llms.txt'))!;
+  const response = served(new Request('https://x/llms.txt'));
   expect(response.headers.get('content-type')).toContain('text/plain');
   const text = await response.text();
   for (const section of ['## Check', '## Install', '## Set up', '## Use']) expect(text).toContain(section);
@@ -235,8 +250,8 @@ test('llms.txt tells an agent how to check, install, set up and use cargo-gc', a
 });
 
 test('only GET and HEAD reach the pages, and assets fall through', async () => {
-  expect(handle(new Request('https://x/', { method: 'POST' }))!.status).toBe(405);
-  const head = handle(new Request('https://x/llms.txt', { method: 'HEAD' }))!;
+  expect(served(new Request('https://x/', { method: 'POST' })).status).toBe(405);
+  const head = served(new Request('https://x/llms.txt', { method: 'HEAD' }));
   expect(head.status).toBe(200);
   expect(await head.text()).toBe('');
   expect(handle(new Request('https://x/site.css'))).toBeNull();
@@ -253,10 +268,10 @@ test('the README and bench/README have the results tables the data gives (bun ru
 
 test("the README leads like the site: its tagline, its pitch at any system's largest saving, then tauri's run", async () => {
   const [, tagline, pitch, proof] = (await repoFile('README.md')).split('\n\n').map((p) => p.replace(/\s+/g, ' '));
-  expect(tagline!.replaceAll('`', '')).toBe(`${TAGLINE}.`);
+  expect(present(tagline, "the README's tagline").replaceAll('`', '')).toBe(`${TAGLINE}.`);
   const largest = Math.max(...platforms.map((system) => largestSaving(system.runs)));
   expect(pitch).toBe(description(String(largest)));
-  const tauri = mac!.runs.find((run) => run.project === 'tauri')!;
+  const tauri = present(mac.runs.find((run) => run.project === 'tauri'), "tauri's run");
   const { plainBytes, gcBytes } = finalSizes(tauri);
   expect(proof).toContain(`after tauri's last ${COMMITS} commits on macOS, its \`target/debug\` was ${gib(gcBytes)} instead of ${gib(plainBytes)}.`);
   // The site's onboarding prompt, first under Install.
@@ -265,7 +280,7 @@ test("the README leads like the site: its tagline, its pitch at any system's lar
 
 test('the README and llms.txt install with what Formula/cargo-gc.rb and bucket/cargo-gc.json provide', async () => {
   const readme = await repoFile('README.md');
-  const llms = await handle(new Request('https://x/llms.txt'))!.text();
+  const llms = await served(new Request('https://x/llms.txt')).text();
   const formula = await repoFile('Formula/cargo-gc.rb');
   const manifest = JSON.parse(await repoFile('bucket/cargo-gc.json'));
   for (const text of [readme, llms]) {
@@ -276,7 +291,7 @@ test('the README and llms.txt install with what Formula/cargo-gc.rb and bucket/c
   expect(formula).toContain('head "https://github.com/leostera/cargo-gc.git"');
   expect(formula.includes('sha256 ')).toBe(!brewInstall.includes('--HEAD'));
   // The formula and the manifest install the same release, from its archives.
-  const version = formula.match(/^  version "([^"]+)"$/m)![1]!;
+  const version = present(formula.match(/^  version "([^"]+)"$/m)?.[1], "the formula's version");
   expect(manifest.version).toBe(version);
   expect(manifest.architecture['64bit'].url).toBe(`${RELEASES}/download/v${version}/cargo-gc-v${version}-x86_64-pc-windows-msvc.zip`);
   expect(manifest.bin).toBe('cargo-gc.exe');

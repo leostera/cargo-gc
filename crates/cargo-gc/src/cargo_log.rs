@@ -14,6 +14,8 @@
 //! This depends on the wording of a debug log line, which Cargo does not promise to keep. If
 //! it changes, a run observes no units, and cargo-gc changes nothing.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::outdated::PackageVersion;
@@ -290,7 +292,7 @@ fn numbered_cause(line: &[u8]) -> Prefix {
     let mut rest = line;
     match take_runs(&mut rest, &[(|b| b == b' ', 1), (|b| b.is_ascii_digit(), 1)]) {
         Prefix::Log => {}
-        undecided_or_not => return undecided_or_not,
+        decided @ (Prefix::Undecided | Prefix::NotLog) => return decided,
     }
     if line.len() - rest.len() != 5 {
         return Prefix::NotLog;
@@ -349,7 +351,7 @@ fn classify_prefix(line: &[u8]) -> Prefix {
     ];
     match take_runs(&mut rest, &uptime) {
         Prefix::Log => {}
-        undecided_or_not => return undecided_or_not,
+        decided @ (Prefix::Undecided | Prefix::NotLog) => return decided,
     }
     let after_seconds = rest;
     let spaces = after_seconds.iter().take_while(|b| **b == b' ').count();
@@ -463,7 +465,6 @@ fn logged_package(span: &[u8]) -> Option<LoggedPackage> {
 /// where Cargo prints them as UTF-8.
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
     PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
 }
 

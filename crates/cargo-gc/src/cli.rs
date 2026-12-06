@@ -107,7 +107,7 @@ pub fn parse(args: Vec<OsString>, env: impl Fn(&str) -> Option<String>) -> Resul
         };
         let (flag, inline_value) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag.to_owned(), Some(value.to_owned())),
-            _ => (arg.clone(), None),
+            Some(_) | None => (arg.clone(), None),
         };
         let mut value = || -> Result<String, UsageError> {
             match inline_value.clone() {

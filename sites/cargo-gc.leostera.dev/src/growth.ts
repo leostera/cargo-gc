@@ -140,7 +140,13 @@ export interface Growth {
   cores: number;
   /** As Node's os module names it, with the release and architecture: `darwin 25.1.0 arm64`. */
   os: string;
-  points: Point[];
+  /** One for each commit shown, the first built from scratch. */
+  points: [Point, ...Point[]];
+}
+
+/** A JSON object: not null, and not a list. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -153,9 +159,7 @@ export function parseGrowth(json: unknown, source: string, commits: number = COM
     throw new Error(`${source}: ${why}`);
   };
   const object = (value: unknown, what: string): Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : fail(`${what} is not an object`);
+    isRecord(value) ? value : fail(`${what} is not an object`);
   const string = (value: unknown, what: string): string =>
     typeof value === 'string' && value !== '' ? value : fail(`${what} is not a string`);
   const count = (value: unknown, what: string): number =>
@@ -172,7 +176,7 @@ export function parseGrowth(json: unknown, source: string, commits: number = COM
   const steps: unknown[] = Array.isArray(results.steps) ? results.steps : fail('steps is not a list');
   if (steps.length === 0) fail('there are no steps');
   if (steps.length < commits) fail(`it has ${steps.length} steps, not ${commits}`);
-  const points = steps.slice(0, commits).map((value: unknown, index: number): Point => {
+  const [first, ...rest] = steps.slice(0, commits).map((value: unknown, index: number): Point => {
     const step = object(value, `step ${index + 1}`);
     const plain = object(step.plain, `step ${index + 1} plain`);
     const gc = object(step.gc, `step ${index + 1} gc`);
@@ -186,6 +190,7 @@ export function parseGrowth(json: unknown, source: string, commits: number = COM
       gcUnits: count(gc.units, 'gc.units'),
     };
   });
+  const points: [Point, ...Point[]] = first ? [first, ...rest] : fail('there are no steps');
   return {
     source,
     project: string(config.name, 'config.name'),
@@ -271,8 +276,9 @@ export function sharedSetup(runs: Growth[]): { steps: number; profile: string; k
  * the first commit, built from scratch.
  */
 export function finalSizes(run: Growth): { cleanBytes: number; plainBytes: number; gcBytes: number } {
-  const last = run.points.at(-1)!;
-  return { cleanBytes: run.points[0]!.plainBytes, plainBytes: last.plainBytes, gcBytes: last.gcBytes };
+  const [clean] = run.points;
+  const last = run.points.at(-1) ?? clean;
+  return { cleanBytes: clean.plainBytes, plainBytes: last.plainBytes, gcBytes: last.gcBytes };
 }
 
 /** Whether cargo gc's build directory ended nearer the clean build's size than plain Cargo's. */

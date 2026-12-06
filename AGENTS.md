@@ -27,6 +27,11 @@ Invariants that must hold (see src/store.rs and its property tests):
 - Cargo's stderr passes through byte for byte, except the log lines cargo-gc asked for.
 When changing the store, plant a bug on purpose and check the property tests catch it.
 
+Run `semguard check` (https://semguard.leostera.dev, rules in semguard.toml) before
+committing: it holds Rust, TypeScript, Python, workflows and manifests to their packs' rules,
+and CI fails on any finding. Fix a finding rather than baselining it; turn a rule off in
+semguard.toml only with a comment saying why it does not fit.
+
 README.md is for people using cargo-gc: what it gives them, install, use, settings, results
 and practical caveats. It leads like the website: the tagline, the site's pitch at the largest
 saving of any system, tauri's run as proof, then Install (the agent prompt first) and the

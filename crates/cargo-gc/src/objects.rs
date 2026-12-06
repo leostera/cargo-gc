@@ -20,6 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -95,6 +97,18 @@ pub fn scan(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
     Ok(units)
 }
 
+/// An object file, and what its name says.
+struct ObjectFile {
+    path: PathBuf,
+    name: ObjectName,
+}
+
+/// A split-layout unit and its directory, `build/<package>/<hash>/`.
+struct UnitDir {
+    unit: UnitId,
+    dir: PathBuf,
+}
+
 /// `build/<package>/<hash>/out/`, with `fingerprint/invoked.timestamp` beside it.
 fn scan_split(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
     let mut unit_dirs = Vec::new();
@@ -102,7 +116,7 @@ fn scan_split(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
         Scope::Only(units) => {
             for unit in units.iter().filter(|unit| unit.layout == Layout::Split) {
                 let dir = profile.join("build").join(&unit.package).join(unit.hash.as_str());
-                unit_dirs.push((unit.clone(), dir));
+                unit_dirs.push(UnitDir { unit: unit.clone(), dir });
             }
         }
         Scope::All => {
@@ -113,20 +127,21 @@ fn scan_split(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
                     else {
                         continue;
                     };
-                    unit_dirs.push((UnitId { layout: Layout::Split, package: package.to_owned(), hash }, unit_dir));
+                    let unit = UnitId { layout: Layout::Split, package: package.to_owned(), hash };
+                    unit_dirs.push(UnitDir { unit, dir: unit_dir });
                 }
             }
         }
     }
-    let found = layout::parallel_map(&unit_dirs, |(unit, dir)| -> io::Result<Option<UnitObjects>> {
+    let found = layout::parallel_map(&unit_dirs, |UnitDir { unit, dir }| -> io::Result<Option<UnitObjects>> {
         let Some(invoked) = modified(&dir.join("fingerprint").join("invoked.timestamp")) else { return Ok(None) };
-        let mut by_name: Vec<(PathBuf, ObjectName)> = Vec::new();
+        let mut files = Vec::new();
         for entry in layout::entries(&dir.join("out"))? {
             if let Some(name) = entry.file_name().to_str().and_then(ObjectName::parse) {
-                by_name.push((entry.path(), name));
+                files.push(ObjectFile { path: entry.path(), name });
             }
         }
-        Ok(with_several_invocations(unit.clone(), invoked, by_name))
+        Ok(with_several_invocations(unit.clone(), invoked, files))
     });
     found.into_iter().filter_map(Result::transpose).collect()
 }
@@ -142,7 +157,7 @@ fn scan_flat(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
     if wanted.as_ref().is_some_and(BTreeSet::is_empty) {
         return Ok(Vec::new());
     }
-    let mut files: BTreeMap<UnitHash, Vec<(PathBuf, ObjectName)>> = BTreeMap::new();
+    let mut files: BTreeMap<UnitHash, Vec<ObjectFile>> = BTreeMap::new();
     for dir in ["deps", "examples"] {
         for entry in layout::entries(&profile.join(dir))? {
             let Some(name) = entry.file_name().to_str().and_then(ObjectName::parse) else { continue };
@@ -150,7 +165,7 @@ fn scan_flat(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
             if wanted.as_ref().is_some_and(|wanted| !wanted.contains(&hash)) {
                 continue;
             }
-            files.entry(hash).or_default().push((entry.path(), name));
+            files.entry(hash).or_default().push(ObjectFile { path: entry.path(), name });
         }
     }
     if files.is_empty() {
@@ -158,7 +173,7 @@ fn scan_flat(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
     }
     let mut units = Vec::new();
     for fingerprint_dir in layout::subdirectories(&profile.join(".fingerprint"))? {
-        let Some((package, hash)) =
+        let Some(layout::PackageHash { package, hash }) =
             fingerprint_dir.file_name().and_then(|name| name.to_str()).and_then(layout::split_package_hash)
         else {
             continue;
@@ -173,18 +188,14 @@ fn scan_flat(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
 
 /// The unit's objects, stat'ed, if they come from more than one invocation: a unit with
 /// one has nothing superseded, and names alone tell, so most units cost no stat at all.
-fn with_several_invocations(
-    unit: UnitId,
-    invoked: SystemTime,
-    files: Vec<(PathBuf, ObjectName)>,
-) -> Option<UnitObjects> {
-    let invocations: BTreeSet<&str> = files.iter().map(|(_, name)| name.invocation.as_str()).collect();
+fn with_several_invocations(unit: UnitId, invoked: SystemTime, files: Vec<ObjectFile>) -> Option<UnitObjects> {
+    let invocations: BTreeSet<&str> = files.iter().map(|file| file.name.invocation.as_str()).collect();
     if invocations.len() < 2 {
         return None;
     }
     let objects = files
         .into_iter()
-        .filter_map(|(path, name)| {
+        .filter_map(|ObjectFile { path, name }| {
             let modified = modified(&path)?;
             Some(Object { path, invocation: name.invocation, modified })
         })
@@ -196,20 +207,36 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::symlink_metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
+/// A file, whatever names link to it.
+#[cfg(unix)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+/// A file among the paths removed: how many of them name it, how many names it has in all,
+/// and what it takes on disk.
+#[cfg(unix)]
+struct Inode {
+    names: u64,
+    links: u64,
+    bytes: u64,
+}
+
 /// The bytes removing `paths` frees: a file that a name not among them links to frees nothing.
 pub fn freed_bytes(paths: &[&Path]) -> u64 {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        // (device, inode) -> (names among `paths`, links in all, bytes)
-        let mut files: BTreeMap<(u64, u64), (u64, u64, u64)> = BTreeMap::new();
+        let mut files: BTreeMap<FileId, Inode> = BTreeMap::new();
         for path in paths {
             let Ok(metadata) = fs::symlink_metadata(path) else { continue };
+            let id = FileId { device: metadata.dev(), inode: metadata.ino() };
             let file =
-                files.entry((metadata.dev(), metadata.ino())).or_insert((0, metadata.nlink(), metadata.blocks() * 512));
-            file.0 += 1;
+                files.entry(id).or_insert(Inode { names: 0, links: metadata.nlink(), bytes: metadata.blocks() * 512 });
+            file.names += 1;
         }
-        files.values().filter(|(names, links, _)| names >= links).map(|(_, _, bytes)| bytes).sum()
+        files.values().filter(|file| file.names >= file.links).map(|file| file.bytes).sum()
     }
     #[cfg(not(unix))]
     {

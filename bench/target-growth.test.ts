@@ -43,7 +43,8 @@ test("a build script that writes into the sources makes neither build compile mo
     );
 
     const [file] = readdirSync(results);
-    const steps = JSON.parse(readFileSync(join(results, file!), "utf8")).steps;
+    if (!file) throw new Error(`${results} has no results`);
+    const steps = JSON.parse(readFileSync(join(results, file), "utf8")).steps;
     expect(steps.map((s: { plain: { exitCode: number }; gc: { exitCode: number } }) => [s.plain.exitCode, s.gc.exitCode])).toEqual([[0, 0], [0, 0]]);
     const logs = join(work, "stamp-commits-logs");
     const crates = (step: string, kind: string) => compiled(readFileSync(join(logs, `${step}-${kind}.log`), "utf8"));

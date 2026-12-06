@@ -123,6 +123,14 @@ function parseConfig(argv: string[]): { config: Config; resultsDir: string } {
     },
   });
   if (!values.repo) throw new Error("--repo <git url> is required");
+  /** A flag's value: every one but --repo and --name has a default. */
+  const flag = (name: keyof typeof values): string => {
+    const value = values[name];
+    if (typeof value !== "string") throw new Error(`--${name} needs a value`);
+    return value;
+  };
+  const repoName = values.repo.replace(/\.git$/, "").split("/").at(-1);
+  if (!repoName) throw new Error(`--repo ${values.repo} names no repository`);
   const positive = (flag: string, text: string) => {
     const value = Number(text);
     if (!Number.isInteger(value) || value < 1) throw new Error(`--${flag} must be a positive integer, not ${text}`);
@@ -131,20 +139,20 @@ function parseConfig(argv: string[]): { config: Config; resultsDir: string } {
   const commits = values.commits;
   if (commits !== "all" && commits !== "lockfile") throw new Error(`--commits must be all or lockfile, not ${commits}`);
   const config: Config = {
-    name: values.name ?? values.repo.replace(/\.git$/, "").split("/").at(-1)!,
+    name: values.name ?? repoName,
     repo: values.repo,
-    dir: values.dir!,
+    dir: flag("dir"),
     commits,
-    steps: positive("steps", values.steps!),
-    command: values.command!.split(/\s+/).filter(Boolean),
-    profile: values.profile!,
-    keep: positive("keep", values.keep!),
-    cargo: values.cargo!,
-    cargoGc: resolve(values["cargo-gc"]!),
-    work: resolve(values.work!),
-    minFreeBytes: positive("min-free-gib", values["min-free-gib"]!) * 2 ** 30,
+    steps: positive("steps", flag("steps")),
+    command: flag("command").split(/\s+/).filter(Boolean),
+    profile: flag("profile"),
+    keep: positive("keep", flag("keep")),
+    cargo: flag("cargo"),
+    cargoGc: resolve(flag("cargo-gc")),
+    work: resolve(flag("work")),
+    minFreeBytes: positive("min-free-gib", flag("min-free-gib")) * 2 ** 30,
   };
-  return { config, resultsDir: resolve(values.results!) };
+  return { config, resultsDir: resolve(flag("results")) };
 }
 
 function run(command: string[], options: { cwd?: string; env?: Record<string, string> } = {}) {
@@ -242,6 +250,8 @@ function main() {
   )
     .split("\n")
     .map(parseCommit);
+  const [first] = commits;
+  if (!first) throw new Error(`${config.repo} has no commits to build`);
 
   const suffix = config.commits === "all" ? "-commits" : "";
   const targets = {
@@ -258,7 +268,7 @@ function main() {
   // build scripts write into the sources.
   const checkouts = { plain: checkout, gc: join(config.work, `${config.name}${suffix}-checkout-gc`) };
   output(["git", "worktree", "prune"], checkout);
-  if (!existsSync(checkouts.gc)) output(["git", "worktree", "add", "--quiet", "--detach", checkouts.gc, commits[0]!.commit], checkout);
+  if (!existsSync(checkouts.gc)) output(["git", "worktree", "add", "--quiet", "--detach", checkouts.gc, first.commit], checkout);
   const workspaces = { plain: join(checkouts.plain, config.dir), gc: join(checkouts.gc, config.dir) };
   const workspace = workspaces.plain;
   // A commit, with the submodules it records, as projects like rustdesk keep crates in them.
@@ -269,7 +279,7 @@ function main() {
     }
   };
   // The first commit's toolchain is the run's: rustup installs a pinned one here, untimed.
-  checkoutAt(commits[0]!.commit);
+  checkoutAt(first.commit);
   const rustc = () => output(["rustc", "--version"], workspace);
   rustc();
 

@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -103,7 +105,8 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     }
     gc_dir.create()?;
     let _state_lock = gc_dir.lock()?;
-    let (mut state, mut warnings) = load_state(&gc_dir);
+    let mut warnings = Vec::new();
+    let mut state = load_state(&gc_dir, &mut warnings);
 
     // Hold Cargo's locks from before looking at the disk until removed artifacts are moved
     // away, so no build can start using one in between.
@@ -111,7 +114,7 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     let looked_at = SystemTime::now();
     let disk = scan_disk(profile)?;
     let scope = recompiled_since(&disk, run.and(state.observed_at));
-    let Plan { mut removals, checked } = observe_and_plan(&mut state, profile, &disk, run, settings.retention);
+    let Plan { mut removals, checked } = state.observe_and_plan(profile, &disk, run, settings.retention);
     let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
     state.observed_at = Some(looked_at);
     let generation = state.store.generation();
@@ -127,14 +130,11 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     };
 
     let due = !removals.is_empty() || !superseded.is_empty();
-    let cargo_locks = match cargo_locks {
-        Some(locks) if due => locks,
-        held_by_cargo => {
-            let busy = held_by_cargo.is_none() && due;
-            state.outdated_checked = if busy { None } else { checked };
-            state.save(&gc_dir.state_file())?;
-            return Ok(report(removals, superseded, disk.len(), busy, warnings));
-        }
+    let busy = cargo_locks.is_none() && due;
+    let Some(cargo_locks) = cargo_locks.filter(|_| due) else {
+        state.outdated_checked = if busy { None } else { checked };
+        state.save(&gc_dir.state_file())?;
+        return Ok(report(removals, superseded, disk.len(), busy, warnings));
     };
 
     let trash = Trash::new(gc_dir.trash());
@@ -159,10 +159,11 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
 /// never saw plans as its first run would.
 fn dry_run(profile: &Path, gc_dir: &GcDir, run: Option<&RunEvidence>, retention: Retention) -> io::Result<Report> {
     let _state_lock = if gc_dir.exists() { Some(gc_dir.lock()?) } else { None };
-    let (mut state, warnings) = load_state(gc_dir);
+    let mut warnings = Vec::new();
+    let mut state = load_state(gc_dir, &mut warnings);
     let disk = scan_disk(profile)?;
     let scope = recompiled_since(&disk, run.and(state.observed_at));
-    let removals = observe_and_plan(&mut state, profile, &disk, run, retention).removals;
+    let removals = state.observe_and_plan(profile, &disk, run, retention).removals;
     let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
     Ok(Report {
         profile: profile.into(),
@@ -176,10 +177,13 @@ fn dry_run(profile: &Path, gc_dir: &GcDir, run: Option<&RunEvidence>, retention:
     })
 }
 
-fn load_state(gc_dir: &GcDir) -> (State, Vec<String>) {
-    let (state, unreadable) = State::load(&gc_dir.state_file());
-    let warnings = unreadable.map(|problem| format!("started over: the saved state was unreadable ({})", problem.0));
-    (state, warnings.into_iter().collect())
+/// The saved state, or an empty one and a warning saying why the saved one was unreadable.
+fn load_state(gc_dir: &GcDir, warnings: &mut Vec<String>) -> State {
+    let loaded = State::load(&gc_dir.state_file());
+    if let Some(problem) = loaded.unreadable {
+        warnings.push(format!("started over: the saved state was unreadable ({})", problem.0));
+    }
+    loaded.state
 }
 
 fn scan_disk(profile: &Path) -> io::Result<BTreeMap<ArtifactId, DiskArtifact>> {
@@ -192,10 +196,10 @@ fn recompiled_since(disk: &BTreeMap<ArtifactId, DiskArtifact>, since: Option<Sys
     Some(
         disk.values()
             .filter_map(|artifact| match &artifact.id {
-                ArtifactId::Unit(unit) if artifact.modified.is_some_and(|modified| modified >= since) => {
-                    Some(unit.clone())
+                ArtifactId::Unit(unit) => {
+                    artifact.modified.is_some_and(|modified| modified >= since).then(|| unit.clone())
                 }
-                _ => None,
+                ArtifactId::Incremental(_) => None,
             })
             .collect(),
     )
@@ -205,72 +209,141 @@ fn objects_scope(units: &Option<BTreeSet<UnitId>>) -> objects::Scope<'_> {
     units.as_ref().map_or(objects::Scope::All, objects::Scope::Only)
 }
 
+/// An artifact due for removal, and why.
+struct Due {
+    artifact: ArtifactId,
+    why: Why,
+}
+
 /// What to remove, and the digest to record as checked for outdated units once all of it is.
 struct Plan {
     removals: Vec<Removal>,
     checked: Option<u64>,
 }
 
-/// Records the run in `state`, and plans what to remove under `retention`, with sizes.
-fn observe_and_plan(
-    state: &mut State,
-    profile: &Path,
-    disk: &BTreeMap<ArtifactId, DiskArtifact>,
-    run: Option<&RunEvidence>,
-    retention: Retention,
-) -> Plan {
-    let observation = observe(disk, run, state.observed_at);
-    state.store.observe(&observation, ArtifactId::starts_generation);
-    state.sizes.retain(|artifact, _| disk.contains_key(artifact));
-    state.packages.retain(|unit, _| disk.contains_key(&ArtifactId::Unit(unit.clone())));
-    if let Some(run) = run {
-        learn(state, profile, disk, run);
-    }
-    let current = current(state);
-    if retention.max_bytes.is_some() {
-        for artifact in disk.values() {
-            size_of(artifact, &mut state.sizes);
+/// How many of a run's most recently compiled units say which toolchain built them: a build
+/// rebuilds everything with a new one, so its newest units are built by the one it used.
+const TOOLCHAIN_WITNESSES: usize = 8;
+
+/// Recording runs and planning: how a run changes the state, and what follows from it.
+impl State {
+    /// Records the run, and plans what to remove under `retention`, with sizes.
+    fn observe_and_plan(
+        &mut self,
+        profile: &Path,
+        disk: &BTreeMap<ArtifactId, DiskArtifact>,
+        run: Option<&RunEvidence>,
+        retention: Retention,
+    ) -> Plan {
+        let observation = observe(disk, run, self.observed_at);
+        self.store.observe(&observation, ArtifactId::starts_generation);
+        self.sizes.retain(|artifact, _| disk.contains_key(artifact));
+        self.packages.retain(|unit, _| disk.contains_key(&ArtifactId::Unit(unit.clone())));
+        if let Some(run) = run {
+            self.learn(profile, disk, run);
         }
+        let current = self.current();
+        if retention.max_bytes.is_some() {
+            for artifact in disk.values() {
+                size_of(artifact, &mut self.sizes);
+            }
+        }
+        let sizes = &self.sizes;
+        let aged = self.store.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
+        let generation = self.store.generation();
+        let mut planned: Vec<Due> = aged
+            .into_iter()
+            .map(|artifact| {
+                let last_used = if self.store.ever_used(&artifact) {
+                    let stamp = self.store.stamp(&artifact).unwrap_or(generation);
+                    LastUsed::GenerationsAgo(generation.get() - stamp.get())
+                } else {
+                    LastUsed::Never
+                };
+                Due { artifact, why: Why::Aged(last_used) }
+            })
+            .collect();
+        // Outdated units and extra caches follow from which units and caches there are and what
+        // is current: while those are as they were when none were left, there are none.
+        let inputs = digest(disk.keys(), &current);
+        let checked = if self.outdated_checked == Some(inputs) {
+            // Removing aged units can leave a crate more caches than units.
+            planned.is_empty().then_some(inputs)
+        } else {
+            let units: Vec<UnitId> = disk
+                .keys()
+                .filter_map(|artifact| match artifact {
+                    ArtifactId::Unit(unit) => Some(unit.clone()),
+                    ArtifactId::Incremental(_) => None,
+                })
+                .collect();
+            let fingerprints = fingerprint::read_all(profile, &units);
+            planned.extend(plan_outdated(self, &current, disk, &fingerprints, &observation.used, &planned));
+            let removed: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
+            Some(digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &current))
+        };
+        let removals = planned
+            .into_iter()
+            .map(|Due { artifact, why }| Removal { bytes: size_of(&disk[&artifact], &mut self.sizes), why, artifact })
+            .collect();
+        Plan { removals, checked }
     }
-    let sizes = &state.sizes;
-    let aged = state.store.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
-    let generation = state.store.generation();
-    let mut planned: Vec<(ArtifactId, Why)> = aged
-        .into_iter()
-        .map(|artifact| {
-            let last_used = if state.store.ever_used(&artifact) {
-                let stamp = state.store.stamp(&artifact).unwrap_or(generation);
-                LastUsed::GenerationsAgo(generation.get() - stamp.get())
-            } else {
-                LastUsed::Never
-            };
-            (artifact, Why::Aged(last_used))
-        })
-        .collect();
-    // Outdated units and extra caches follow from which units and caches there are and what
-    // is current: while those are as they were when none were left, there are none.
-    let inputs = digest(disk.keys(), &current);
-    let checked = if state.outdated_checked == Some(inputs) {
-        // Removing aged units can leave a crate more caches than units.
-        planned.is_empty().then_some(inputs)
-    } else {
-        let units: Vec<UnitId> = disk
-            .keys()
+
+    /// Records what the run showed: its units' package versions, the lock files it built from,
+    /// and that they now build with the toolchain its newest units were built by.
+    fn learn(&mut self, profile: &Path, disk: &BTreeMap<ArtifactId, DiskArtifact>, run: &RunEvidence) {
+        for (unit, package) in &run.packages {
+            if disk.contains_key(&ArtifactId::Unit(unit.clone())) {
+                self.packages.insert(unit.clone(), package.clone());
+            }
+        }
+        let mut newest: Vec<(Option<SystemTime>, &UnitId)> = run
+            .used
+            .iter()
             .filter_map(|artifact| match artifact {
-                ArtifactId::Unit(unit) => Some(unit.clone()),
+                ArtifactId::Unit(unit) => Some((disk.get(artifact)?.modified, unit)),
                 ArtifactId::Incremental(_) => None,
             })
             .collect();
-        let fingerprints = fingerprint::read_all(profile, &units);
-        planned.extend(plan_outdated(state, &current, disk, &fingerprints, &observation.used, &planned));
-        let removed: BTreeSet<&ArtifactId> = planned.iter().map(|(artifact, _)| artifact).collect();
-        Some(digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &current))
-    };
-    let removals = planned
-        .into_iter()
-        .map(|(artifact, why)| Removal { bytes: size_of(&disk[&artifact], &mut state.sizes), why, artifact })
-        .collect();
-    Plan { removals, checked }
+        newest.sort_by(|a, b| b.cmp(a));
+        let rustc: BTreeSet<u64> = newest
+            .iter()
+            .take(TOOLCHAIN_WITNESSES)
+            .filter_map(|(_, unit)| fingerprint::read(&fingerprint::dir(profile, unit)).rustc)
+            .collect();
+        for lock in &run.lockfiles {
+            let known = self.workspaces.entry(lock.clone()).or_default();
+            if !rustc.is_empty() {
+                *known = rustc.clone();
+            }
+        }
+    }
+
+    /// What current builds use: the package versions in every lock file a run built from, and
+    /// the toolchains their last runs built with. A lock file that is gone no longer counts; if
+    /// one cannot be read, or a workspace's toolchain is not known, neither is what is current.
+    fn current(&mut self) -> Current {
+        let mut packages = Some(BTreeSet::new());
+        self.workspaces.retain(|lock, _| match lockfile::read(lock) {
+            lockfile::Read::Packages(listed) => {
+                if let Some(packages) = packages.as_mut() {
+                    packages.extend(listed);
+                }
+                true
+            }
+            lockfile::Read::Missing => false,
+            lockfile::Read::Unknown => {
+                packages = None;
+                true
+            }
+        });
+        if self.workspaces.is_empty() {
+            return Current::default();
+        }
+        let rustc = (!self.workspaces.values().any(BTreeSet::is_empty))
+            .then(|| self.workspaces.values().flatten().copied().collect());
+        Current { packages, rustc }
+    }
 }
 
 fn digest<'a>(artifacts: impl Iterator<Item = &'a ArtifactId>, current: &Current) -> u64 {
@@ -282,66 +355,6 @@ fn digest<'a>(artifacts: impl Iterator<Item = &'a ArtifactId>, current: &Current
     hasher.finish()
 }
 
-/// How many of a run's most recently compiled units say which toolchain built them: a build
-/// rebuilds everything with a new one, so its newest units are built by the one it used.
-const TOOLCHAIN_WITNESSES: usize = 8;
-
-/// Records what the run showed: its units' package versions, the lock files it built from,
-/// and that they now build with the toolchain its newest units were built by.
-fn learn(state: &mut State, profile: &Path, disk: &BTreeMap<ArtifactId, DiskArtifact>, run: &RunEvidence) {
-    for (unit, package) in &run.packages {
-        if disk.contains_key(&ArtifactId::Unit(unit.clone())) {
-            state.packages.insert(unit.clone(), package.clone());
-        }
-    }
-    let mut newest: Vec<(Option<SystemTime>, &UnitId)> = run
-        .used
-        .iter()
-        .filter_map(|artifact| match artifact {
-            ArtifactId::Unit(unit) => Some((disk.get(artifact)?.modified, unit)),
-            ArtifactId::Incremental(_) => None,
-        })
-        .collect();
-    newest.sort_by(|a, b| b.cmp(a));
-    let rustc: BTreeSet<u64> = newest
-        .iter()
-        .take(TOOLCHAIN_WITNESSES)
-        .filter_map(|(_, unit)| fingerprint::read(&fingerprint::dir(profile, unit)).rustc)
-        .collect();
-    for lock in &run.lockfiles {
-        let known = state.workspaces.entry(lock.clone()).or_default();
-        if !rustc.is_empty() {
-            *known = rustc.clone();
-        }
-    }
-}
-
-/// What current builds use: the package versions in every lock file a run built from, and
-/// the toolchains their last runs built with. A lock file that is gone no longer counts; if
-/// one cannot be read, or a workspace's toolchain is not known, neither is what is current.
-fn current(state: &mut State) -> Current {
-    let mut packages = Some(BTreeSet::new());
-    state.workspaces.retain(|lock, _| match lockfile::read(lock) {
-        lockfile::Read::Packages(listed) => {
-            if let Some(packages) = packages.as_mut() {
-                packages.extend(listed);
-            }
-            true
-        }
-        lockfile::Read::Missing => false,
-        lockfile::Read::Unknown => {
-            packages = None;
-            true
-        }
-    });
-    if state.workspaces.is_empty() {
-        return Current::default();
-    }
-    let rustc = (!state.workspaces.values().any(BTreeSet::is_empty))
-        .then(|| state.workspaces.values().flatten().copied().collect());
-    Current { packages, rustc }
-}
-
 /// The outdated units, and the incremental caches beyond what the units left can use, of
 /// what `planned` does not already remove. Nothing `used` is planned.
 fn plan_outdated(
@@ -350,9 +363,9 @@ fn plan_outdated(
     disk: &BTreeMap<ArtifactId, DiskArtifact>,
     fingerprints: &BTreeMap<UnitId, Fingerprint>,
     used: &BTreeSet<ArtifactId>,
-    planned: &[(ArtifactId, Why)],
-) -> Vec<(ArtifactId, Why)> {
-    let planned: BTreeSet<&ArtifactId> = planned.iter().map(|(artifact, _)| artifact).collect();
+    planned: &[Due],
+) -> Vec<Due> {
+    let planned: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
     let facts: BTreeMap<ArtifactId, UnitFacts> = fingerprints
         .iter()
         .map(|(unit, fingerprint)| {
@@ -381,16 +394,18 @@ fn plan_outdated(
     let caches: Vec<Cache<ArtifactId>> = disk
         .values()
         .filter_map(|artifact| match &artifact.id {
-            ArtifactId::Incremental(name) if !planned.contains(&artifact.id) => {
-                Some(Cache { key: artifact.id.clone(), name: name.clone(), modified: artifact.modified })
-            }
-            _ => None,
+            ArtifactId::Incremental(name) => (!planned.contains(&artifact.id)).then(|| Cache {
+                key: artifact.id.clone(),
+                name: name.clone(),
+                modified: artifact.modified,
+            }),
+            ArtifactId::Unit(_) => None,
         })
         .collect();
     let extra = outdated::extra_caches(&caches, &units_left, used);
 
-    let outdated = outdated.into_iter().map(|unit| (unit, Why::Outdated));
-    outdated.chain(extra.into_iter().map(|cache| (cache, Why::ExtraCache))).collect()
+    let outdated = outdated.into_iter().map(|artifact| Due { artifact, why: Why::Outdated });
+    outdated.chain(extra.into_iter().map(|artifact| Due { artifact, why: Why::ExtraCache })).collect()
 }
 
 /// What is on disk, and what was used: what the run consulted, and whatever was written
@@ -442,7 +457,6 @@ fn disk_usage(path: &Path) -> u64 {
 
 #[cfg(unix)]
 fn allocated(metadata: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     metadata.blocks() * 512
 }
 
@@ -533,8 +547,8 @@ fn remove_empty_package_dirs(profile: &Path, removed: &BTreeSet<ArtifactId>) {
     let packages: BTreeSet<&str> = removed
         .iter()
         .filter_map(|artifact| match artifact {
-            ArtifactId::Unit(unit) if unit.layout == layout::Layout::Split => Some(unit.package.as_str()),
-            _ => None,
+            ArtifactId::Unit(unit) => (unit.layout == layout::Layout::Split).then_some(unit.package.as_str()),
+            ArtifactId::Incremental(_) => None,
         })
         .collect();
     for package in packages {
@@ -571,8 +585,9 @@ impl Trash {
     /// Deletes everything in the trash, including what an interrupted run left there.
     fn empty(&self) -> io::Result<()> {
         match fs::remove_dir_all(&self.dir) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
         }
     }
 }
@@ -598,7 +613,7 @@ mod tests {
         fs::write(&one, LOCK).unwrap();
         fs::write(&two, LOCK.replace("itoa", "memchr")).unwrap();
         let mut state = state_with(&[(&one, &[7]), (&two, &[8])]);
-        let current = current(&mut state);
+        let current = state.current();
         let names: BTreeSet<String> = current.packages.unwrap().into_iter().map(|p| p.name).collect();
         assert_eq!(names, BTreeSet::from(["itoa".to_owned(), "memchr".to_owned()]));
         assert_eq!(current.rustc, Some(BTreeSet::from([7, 8])));
@@ -620,11 +635,11 @@ mod tests {
         let (kept, gone) = (dir.path().join("kept.lock"), dir.path().join("gone.lock"));
         fs::write(&kept, LOCK).unwrap();
         let mut state = state_with(&[(&kept, &[7]), (&gone, &[8])]);
-        let current = current(&mut state);
+        let current = state.current();
         assert_eq!(current.packages.map(|packages| packages.len()), Some(1));
         assert_eq!(current.rustc, Some(BTreeSet::from([7])));
         assert!(!state.workspaces.contains_key(&gone));
-        assert_eq!(super::current(&mut State::default()), Current::default());
+        assert_eq!(State::default().current(), Current::default());
     }
 
     #[test]
@@ -635,11 +650,11 @@ mod tests {
         fs::create_dir(&unreadable).unwrap();
         // A lock file that cannot be read could list anything.
         let mut state = state_with(&[(&lock, &[7]), (&unreadable, &[7])]);
-        assert_eq!(current(&mut state).packages, None);
+        assert_eq!(state.current().packages, None);
         // Nor is a toolchain known for a workspace no run has shown one for.
         let other = dir.path().join("other.lock");
         fs::write(&other, LOCK).unwrap();
         let mut state = state_with(&[(&lock, &[7]), (&other, &[])]);
-        assert_eq!(current(&mut state).rustc, None);
+        assert_eq!(state.current().rustc, None);
     }
 }

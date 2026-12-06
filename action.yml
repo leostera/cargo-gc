@@ -58,7 +58,7 @@ runs:
         echo "hash=$hash" >> "$GITHUB_OUTPUT"
         echo "root=$root" >> "$GITHUB_OUTPUT"
     - id: binary
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.source.outputs.root }}
         key: cargo-gc-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.hash }}
@@ -85,7 +85,7 @@ runs:
     # newest one with the same prefix. cargo gc keeps each saved build directory collected.
     - id: target
       if: inputs.cache-target == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ inputs.target-dir }}
         key: cargo-gc-target-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ inputs.cache-key }}-${{ github.run_id }}-${{ github.run_attempt }}

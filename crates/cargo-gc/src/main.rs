@@ -106,7 +106,7 @@ fn collect_used(run: &CargoRun, command: &[OsString], settings: Settings, printe
     let mut used_by_profile: BTreeMap<PathBuf, BTreeSet<ArtifactId>> = BTreeMap::new();
     let mut packages: BTreeMap<UnitId, PackageVersion> = BTreeMap::new();
     for logged in &run.units {
-        if let Some((profile, unit)) = layout::unit_of_fingerprint(&logged.fingerprint) {
+        if let Some(layout::FingerprintOwner { profile, unit }) = layout::unit_of_fingerprint(&logged.fingerprint) {
             if let Some(package) = &logged.package {
                 packages.insert(unit.clone(), package.version.clone());
             }

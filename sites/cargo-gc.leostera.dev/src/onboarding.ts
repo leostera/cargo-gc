@@ -1,8 +1,8 @@
 /** What an agent reads to set cargo-gc up: /llms.txt, and the prompt that points at it. */
 import skill from '../../../skills/cargo-gc/SKILL.md?raw';
+import { REPO, SITE } from '../site.config.ts';
 
-export const SITE = 'https://cargo-gc.leostera.dev';
-export const REPO = 'https://github.com/leostera/cargo-gc';
+export { REPO, SITE };
 export const installCommand = 'cargo install cargo-gc --locked';
 export const mainInstall = `cargo install --git ${REPO} --locked`;
 export const brewTap = `brew tap leostera/cargo-gc ${REPO}`;
