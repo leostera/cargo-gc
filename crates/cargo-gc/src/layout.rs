@@ -289,8 +289,8 @@ pub fn profile_dirs(build_dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(profiles)
 }
 
-/// Maps `f` over `items`, in order, on a few threads: scanning a build directory is mostly
-/// waiting for the file system, one stat at a time.
+/// Maps `f` over `items`, in order, on a few threads: work on a build directory is mostly
+/// waiting for the file system, one call at a time.
 pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     const MAX_THREADS: usize = 8;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
@@ -299,7 +299,7 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + 
     std::thread::scope(|scope| {
         let chunks: Vec<_> =
             items.chunks(chunk_len).map(|chunk| scope.spawn(move || chunk.iter().map(f).collect::<Vec<R>>())).collect();
-        chunks.into_iter().flat_map(|chunk| chunk.join().expect("a scanning thread panicked")).collect()
+        chunks.into_iter().flat_map(|chunk| chunk.join().expect("a thread mapping items panicked")).collect()
     })
 }
 

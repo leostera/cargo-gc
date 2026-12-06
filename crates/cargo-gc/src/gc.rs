@@ -244,9 +244,7 @@ impl State {
         }
         let current = self.current();
         if retention.max_bytes.is_some() {
-            for artifact in disk.values() {
-                size_of(artifact, &mut self.sizes);
-            }
+            measure(disk.values(), &mut self.sizes);
         }
         let sizes = &self.sizes;
         let aged = self.store.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
@@ -282,9 +280,15 @@ impl State {
             let removed: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
             Some(digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &current))
         };
+        measure(planned.iter().map(|due| &disk[&due.artifact]), &mut self.sizes);
+        let sizes = &self.sizes;
         let removals = planned
             .into_iter()
-            .map(|Due { artifact, why }| Removal { bytes: size_of(&disk[&artifact], &mut self.sizes), why, artifact })
+            .map(|Due { artifact, why }| Removal {
+                bytes: sizes.get(&artifact).map_or(0, |measured| measured.bytes),
+                why,
+                artifact,
+            })
             .collect();
         Plan { removals, checked }
     }
@@ -428,19 +432,27 @@ fn observe(
     Observation { present: disk.keys().cloned().collect(), used }
 }
 
-/// The bytes `artifact` takes on disk, from `sizes` if it was not written since it was
-/// measured, and measured otherwise.
-fn size_of(artifact: &DiskArtifact, sizes: &mut BTreeMap<ArtifactId, Measured>) -> u64 {
-    let modified_ns = artifact.modified.and_then(state::unix_nanos);
-    if let Some(measured) = sizes.get(&artifact.id)
-        && measured.modified_ns.is_some()
-        && measured.modified_ns == modified_ns
-    {
-        return measured.bytes;
+/// An artifact whose size on disk needs measuring, and its modification time when seen.
+struct Stale<'a> {
+    artifact: &'a DiskArtifact,
+    modified_ns: Option<u64>,
+}
+
+/// Records in `sizes` the bytes each of `artifacts` takes on disk. One that was not written
+/// since it was measured keeps its size; the others are measured, on a few threads: measuring
+/// is a walk of everything under an artifact, and a first run measures a whole directory.
+fn measure<'a>(artifacts: impl Iterator<Item = &'a DiskArtifact>, sizes: &mut BTreeMap<ArtifactId, Measured>) {
+    let stale: Vec<Stale<'a>> = artifacts
+        .map(|artifact| Stale { artifact, modified_ns: artifact.modified.and_then(state::unix_nanos) })
+        .filter(|entry| {
+            let measured_at = sizes.get(&entry.artifact.id).and_then(|measured| measured.modified_ns);
+            measured_at.is_none() || measured_at != entry.modified_ns
+        })
+        .collect();
+    let bytes = layout::parallel_map(&stale, |entry| entry.artifact.paths.iter().map(|path| disk_usage(path)).sum());
+    for (Stale { artifact, modified_ns }, bytes) in stale.into_iter().zip(bytes) {
+        sizes.insert(artifact.id.clone(), Measured { bytes, modified_ns });
     }
-    let bytes = artifact.paths.iter().map(|path| disk_usage(path)).sum();
-    sizes.insert(artifact.id.clone(), Measured { bytes, modified_ns });
-    bytes
 }
 
 /// The bytes allocated to `path` and everything under it. Clones and hard links are counted
@@ -570,7 +582,6 @@ impl Trash {
     }
 
     fn take(&self, path: &Path) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
         loop {
             let n = self.next.get();
             self.next.set(n + 1);
@@ -578,12 +589,32 @@ impl Trash {
             if fs::symlink_metadata(&destination).is_ok() {
                 continue;
             }
-            return fs::rename(path, destination);
+            return match fs::rename(path, &destination) {
+                Ok(()) => Ok(()),
+                // No trash yet, or it was removed: make it and move again.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&self.dir)?;
+                    fs::rename(path, destination)
+                }
+                Err(err) => Err(err),
+            };
         }
     }
 
-    /// Deletes everything in the trash, including what an interrupted run left there.
+    /// Deletes everything in the trash, including what an interrupted run left there, on a
+    /// few threads: each entry is one moved path, a file or a whole tree, and they share
+    /// nothing.
     fn empty(&self) -> io::Result<()> {
+        let entries = layout::entries(&self.dir)?;
+        let deleted = layout::parallel_map(&entries, |entry| {
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                return fs::remove_dir_all(&path);
+            }
+            // Windows deletes a link to a directory as a directory.
+            fs::remove_file(&path).or_else(|err| fs::remove_dir(&path).map_err(|_| err))
+        });
+        deleted.into_iter().collect::<io::Result<()>>()?;
         match fs::remove_dir_all(&self.dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -595,6 +626,8 @@ impl Trash {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     const LOCK: &str = "version = 4\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.19\"\n";
 
@@ -627,6 +660,106 @@ mod tests {
         assert!(collect_profile(dir.path(), None, settings).is_err());
         assert!(dir.path().join("incremental/notes-2024").is_dir());
         assert!(!dir.path().join(".cargo-gc").exists());
+    }
+
+    #[test]
+    fn a_trash_that_is_gone_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        let file = |name: &str| {
+            fs::write(dir.path().join(name), b"x").unwrap();
+            dir.path().join(name)
+        };
+        trash.take(&file("one")).unwrap();
+        fs::remove_dir_all(&trash.dir).unwrap();
+        trash.take(&file("two")).unwrap();
+        assert_eq!(fs::read_dir(&trash.dir).unwrap().count(), 1);
+        // What is not there to move is still an error.
+        let missing = trash.take(&dir.path().join("three")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emptying_the_trash_deletes_links_and_keeps_what_they_lead_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        let (kept_dir, kept_file) = (dir.path().join("dir"), dir.path().join("dir/file"));
+        fs::create_dir_all(&kept_dir).unwrap();
+        fs::write(&kept_file, b"x").unwrap();
+        fs::create_dir(&trash.dir).unwrap();
+        std::os::unix::fs::symlink(&kept_dir, trash.dir.join("1-0")).unwrap();
+        std::os::unix::fs::symlink(&kept_file, trash.dir.join("1-1")).unwrap();
+        trash.empty().unwrap();
+        assert!(!trash.dir.exists());
+        assert!(kept_file.is_file());
+    }
+
+    /// A directory that cannot be written keeps what is in it from being deleted.
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_deleted_from_the_trash_is_an_error_and_the_rest_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        let held = trash.dir.join("1-0");
+        fs::create_dir_all(&held).unwrap();
+        fs::write(held.join("file"), b"x").unwrap();
+        for n in 1..20 {
+            fs::write(trash.dir.join(format!("1-{n}")), b"x").unwrap();
+        }
+        let allow = |mode| fs::set_permissions(&held, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o555);
+        if trash.empty().is_ok() {
+            // Whoever runs this may delete anything.
+            return;
+        }
+        allow(0o755);
+        assert_eq!(fs::read_dir(&trash.dir).unwrap().count(), 1);
+        trash.empty().unwrap();
+        assert!(!trash.dir.exists());
+    }
+
+    #[test]
+    fn emptying_the_trash_takes_what_an_interrupted_run_left_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::new(dir.path().join("trash"));
+        trash.empty().unwrap();
+        for n in 0..40 {
+            fs::create_dir_all(trash.dir.join(format!("1-{n}/deep/er"))).unwrap();
+            fs::write(trash.dir.join(format!("1-{n}/deep/er/file")), b"x").unwrap();
+            fs::write(trash.dir.join(format!("2-{n}")), b"x").unwrap();
+        }
+        trash.empty().unwrap();
+        assert!(!trash.dir.exists());
+    }
+
+    #[test]
+    fn sizes_are_measured_once_and_again_only_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let written_at = |second| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second));
+        let mut caches: Vec<DiskArtifact> = ["one", "two", "three"]
+            .iter()
+            .map(|name| DiskArtifact {
+                id: ArtifactId::Incremental((*name).to_owned()),
+                paths: vec![dir.path().join(name)],
+                modified: written_at(1),
+            })
+            .collect();
+        caches[1].modified = None;
+        let write = |len| caches.iter().for_each(|cache| fs::write(&cache.paths[0], vec![7u8; len]).unwrap());
+        let mut sizes = BTreeMap::new();
+        write(20_000);
+        measure(caches.iter(), &mut sizes);
+        let first = disk_usage(&caches[0].paths[0]);
+        assert!(first >= 20_000);
+        assert!(caches.iter().all(|cache| sizes[&cache.id].bytes == first));
+
+        // Written since, with no time to tell by, and not written since as far as is known.
+        write(200_000);
+        caches[0].modified = written_at(2);
+        measure(caches.iter(), &mut sizes);
+        assert!(sizes[&caches[0].id].bytes > first && sizes[&caches[1].id].bytes > first);
+        assert_eq!(sizes[&caches[2].id].bytes, first);
     }
 
     #[test]
