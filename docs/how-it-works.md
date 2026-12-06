@@ -62,8 +62,11 @@ The worst a removal can do is cost a rebuild: Cargo checks every unit's
 fingerprint, and rebuilds whatever is missing.
 
 - Artifacts are removed only while cargo-gc holds Cargo's locks on the profile directory, and
-  never while Cargo is building in it. Each unit is moved out in one rename, its fingerprint
-  first, so Cargo never sees half a unit.
+  never while Cargo is building in it. It holds every lock any Cargo takes there, creating a
+  lock file it does not find: Cargo 1.98 and older take `.cargo-lock`, and 1.99 and newer
+  `.cargo-build-lock` in a separate `build-dir`. Each unit is moved out in one rename, its
+  fingerprint first, so Cargo never sees half a unit. specs/cargo_locks.spock checks the
+  locking against every interleaving with those Cargos' builds.
 - Only units and incremental caches it recognizes are touched, and inside units it keeps,
   only object files of earlier rustc invocations: never uplifted binaries, `target/doc`,
   scratch directories such as the `target/tmp` that tests write, or anything else in

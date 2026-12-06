@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- cargo-gc creates a Cargo lock file it does not find, and holds it too, rather than skipping
+  it. In a separate `build-dir`, Cargo 1.99 and newer hold only `.cargo-build-lock`, which
+  they create on their first build there. A build-dir an older Cargo left with only
+  `.cargo-lock` could be collected while that first build ran, which could fail it rather
+  than cost a rebuild. Found by model checking specs/cargo_locks.spock.
+
 ## [0.2] — 2026-12-01
 
 - `cargo gc run`, `test` and `bench` collect only directories Cargo builds into. A program

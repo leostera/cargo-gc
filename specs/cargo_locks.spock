@@ -1,0 +1,174 @@
+// cargo-gc removes units only while it holds every lock a Cargo build takes on the profile
+// directory, so no build reads a unit while it is being removed.
+//
+// Cargo 1.98 and older hold `.cargo-lock` while they build. Cargo 1.99 and newer hold
+// `.cargo-lock`, `.cargo-build-lock` and `.cargo-artifact-lock` in `target/<profile>`, but
+// only `.cargo-build-lock` in a separate `build-dir`. A Cargo creates a lock file it needs
+// and does not find, then waits for it. cargo-gc takes each lock without waiting, in order,
+// and gives up if Cargo holds one.
+//
+// `CREATES` is whether cargo-gc creates a lock file it does not find, rather than skipping
+// it. Skipping lets a build-dir last built by Cargo 1.98 be collected while a newer Cargo's
+// first build there runs: cargo-gc holds `.cargo-lock`, which that Cargo no longer takes.
+
+const CREATES: Bool;
+
+type Lock = | Legacy | Build | Artifact
+
+// The Cargo builds that may run on the profile directory, and which locks each holds.
+type Cargo = | Old | NewTarget | NewBuildDir
+
+type Gc = | Idle | Locking { next: 0..=3 } | Collecting | Done | Busy
+
+type Run = | NotStarted | Taking { next: 0..=3 } | Building | Finished
+
+struct State {
+    // Lock files on disk.
+    files: Set<Lock>,
+    // Who holds each lock file.
+    cargo_holds: Set<Lock>,
+    gc_holds: Set<Lock>,
+    gc: Gc,
+    // The builds of each Cargo: at most one of each runs.
+    runs: Map<Cargo, Run>,
+}
+
+// cargo-gc's order, `CARGO_LOCKS` in state.rs.
+fn lock_at(i: Int) -> Lock {
+    if i == 0 { Legacy } else { if i == 1 { Build } else { Artifact } }
+}
+
+// The locks a Cargo holds while it builds, in the order it takes them.
+fn needs(cargo: Cargo) -> Seq<Lock> {
+    match cargo {
+        Old => [Legacy],
+        NewTarget => [Legacy, Build, Artifact],
+        NewBuildDir => [Build],
+    }
+}
+
+impl State {
+    // A profile directory an older Cargo built: it has `.cargo-lock` only.
+    action init() -> State {
+        State {
+            files: {Legacy},
+            cargo_holds: {},
+            gc_holds: {},
+            gc: Idle,
+            runs: { c -> NotStarted for c: Cargo },
+        }
+    }
+
+    action gc_start(self) -> State {
+        require self.gc == Idle;
+        Self { ..self, gc: Locking { next: 0 } }
+    }
+
+    // `try_lock_cargo`: the next lock in cargo-gc's order.
+    action gc_take(self) -> State {
+        require let Locking { next } = self.gc;
+        if next == 3 {
+            Self { ..self, gc: Collecting }
+        } else {
+            let lock = lock_at(next);
+            if !(lock in self.files) && !CREATES {
+                Self { ..self, gc: Locking { next: next + 1 } }
+            } else {
+                if lock in self.cargo_holds {
+                    // Cargo holds it: give up, and let the locks go.
+                    Self { ..self, gc_holds: {}, gc: Busy }
+                } else {
+                    Self {
+                        ..self,
+                        files: self.files | {lock},
+                        gc_holds: self.gc_holds | {lock},
+                        gc: Locking { next: next + 1 },
+                    }
+                }
+            }
+        }
+    }
+
+    // Removing is done: the trash is emptied after the locks go.
+    action gc_finish(self) -> State {
+        require self.gc == Collecting;
+        Self { ..self, gc_holds: {}, gc: Done }
+    }
+
+    action cargo_start(self, c: Cargo) -> State {
+        require self.runs[c] == NotStarted;
+        Self { ..self, runs: self.runs.update(c, Taking { next: 0 }) }
+    }
+
+    // A Cargo creates the next lock it needs if it is missing, and waits while it is held.
+    action cargo_take(self, c: Cargo) -> State {
+        require let Taking { next } = self.runs[c];
+        let wanted = needs(c);
+        if next == wanted.len() {
+            Self { ..self, runs: self.runs.update(c, Building) }
+        } else {
+            let lock = wanted[next];
+            require !(lock in self.gc_holds) && !(lock in self.cargo_holds);
+            Self {
+                ..self,
+                files: self.files | {lock},
+                cargo_holds: self.cargo_holds | {lock},
+                runs: self.runs.update(c, Taking { next: next + 1 }),
+            }
+        }
+    }
+
+    action cargo_finish(self, c: Cargo) -> State {
+        require self.runs[c] == Building;
+        Self {
+            ..self,
+            cargo_holds: self.cargo_holds - { l for l in needs_set(c) },
+            runs: self.runs.update(c, Finished),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.gc_start(),
+            self.gc_take(),
+            self.gc_finish(),
+            any c: Cargo {
+                any { self.cargo_start(c), self.cargo_take(c), self.cargo_finish(c) }
+            },
+        }
+    }
+
+    // No build runs while cargo-gc removes.
+    fn never_collects_under_a_build(self) -> Bool {
+        self.gc == Collecting ==> all c: Cargo { self.runs[c] != Building }
+    }
+
+    fn settled(self) -> Bool {
+        (self.gc == Done || self.gc == Busy) && all c: Cargo { self.runs[c] == Finished }
+    }
+}
+
+fn needs_set(c: Cargo) -> Set<Lock> {
+    match c {
+        Old => ({Legacy}),
+        NewTarget => ({Legacy, Build, Artifact}),
+        NewBuildDir => ({Build}),
+    }
+}
+
+// cargo-gc as of v0.2: a lock file it does not find is skipped.
+model skips_missing_locks {
+    const CREATES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_collects_under_a_build];
+    terminal = State::settled;
+    expect = invariant(State::never_collects_under_a_build);
+}
+
+// The fix: cargo-gc creates a lock file it does not find, then takes it.
+model creates_missing_locks {
+    ..skips_missing_locks;
+    const CREATES = true;
+    expect = ok;
+}

@@ -234,14 +234,16 @@ pub struct CargoLocks {
 }
 
 /// Takes every Cargo lock in `profile` without waiting. `None` if Cargo holds any of them.
+///
+/// A lock file that is missing is created and taken too: which ones a Cargo takes depends on
+/// its version and on the layout. In a separate `build-dir`, Cargo 1.99 and newer take only
+/// `.cargo-build-lock`, creating it on their first build there, so skipping it would let a
+/// build-dir that an older Cargo left with only `.cargo-lock` be collected under that build
+/// (specs/cargo_locks.spock). An empty lock file is what Cargo would create.
 pub fn try_lock_cargo(profile: &Path) -> io::Result<Option<CargoLocks>> {
     let mut held = Vec::new();
     for name in CARGO_LOCKS {
-        let file = match OpenOptions::new().read(true).write(true).open(profile.join(name)) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(profile.join(name))?;
         match file.try_lock() {
             Ok(()) => held.push(file),
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -318,5 +320,21 @@ mod tests {
         assert!(matches!(cargo.try_lock(), Err(TryLockError::WouldBlock)));
         drop(held);
         cargo.try_lock().unwrap();
+    }
+
+    /// A build-dir an older Cargo built has `.cargo-lock` only; Cargo 1.99 and newer build
+    /// there holding `.cargo-build-lock`, which they create.
+    #[test]
+    fn a_cargo_lock_file_that_is_missing_is_created_and_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let held = try_lock_cargo(profile).unwrap().expect("nothing holds the locks");
+        for name in CARGO_LOCKS {
+            let cargo = File::options().read(true).write(true).create(true).truncate(false).open(profile.join(name));
+            assert!(matches!(cargo.unwrap().try_lock(), Err(TryLockError::WouldBlock)), "{name}");
+        }
+        drop(held);
+        assert_eq!(fs::read(profile.join(".cargo-build-lock")).unwrap(), b"", "an empty lock file, as Cargo's");
     }
 }
