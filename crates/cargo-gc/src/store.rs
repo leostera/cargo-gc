@@ -479,4 +479,66 @@ mod tests {
         }
         QuickCheck::new().tests(2000).quickcheck(property as fn(Vec<Run>, u64) -> bool);
     }
+
+    /// Random runs of the store as `gc.rs` makes them: observe, plan, forget what was removed.
+    /// No run's plan removes what it used. With `CARGO_GC_SPOCK_TRACES` set, each run is also
+    /// written there for `spock trace specs/store.spock <file> --model traced`, which checks
+    /// every step against the spec's; in its model, artifact `a` takes `a + 1` bytes, and only 0
+    /// starts no generation.
+    #[test]
+    fn the_store_follows_its_spec() {
+        use std::io::Write;
+
+        const ARTIFACTS: u8 = 4;
+        const GENERATIONS: u64 = 5;
+        let traces = std::env::var_os("CARGO_GC_SPOCK_TRACES").map(std::path::PathBuf::from);
+        if let Some(dir) = &traces {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let retention = Retention { keep: NonZeroU64::new(3).unwrap(), max_bytes: Some(5), drop_unused: true };
+        let size_of = |artifact: &u8| u64::from(*artifact) + 1;
+        let starts_generation = |artifact: &u8| *artifact != 0;
+        let mut random = Gen::new(64);
+        let subset = |random: &mut Gen, of: &BTreeSet<u8>| -> BTreeSet<u8> {
+            of.iter().copied().filter(|_| bool::arbitrary(random)).collect()
+        };
+        let all: BTreeSet<u8> = (0..ARTIFACTS).collect();
+        for n in 0..200 {
+            let mut store = Store::default();
+            let state = |store: &Store<u8>, planned: &[u8]| {
+                serde_json::json!({
+                    "generation": store.generation.get(),
+                    "stamps": store.stamps.iter().map(|(key, stamp)| (key, stamp.get())).collect::<Vec<_>>(),
+                    "unused": store.unused,
+                    "planned": planned,
+                })
+            };
+            let mut lines = vec![serde_json::json!({ "state": state(&store, &[]) })];
+            for _ in 0..12 {
+                let present = subset(&mut random, &all);
+                let used = subset(&mut random, &present);
+                store.observe(&Observation { present: present.clone(), used: used.clone() }, starts_generation);
+                let planned = store.plan(retention, size_of);
+                assert!(
+                    planned.iter().all(|artifact| !used.contains(artifact)),
+                    "{planned:?} removes what {used:?} used"
+                );
+                store.forget(&planned);
+                lines.push(serde_json::json!({
+                    "action": "run",
+                    "args": [present, used],
+                    "state": state(&store, &planned),
+                }));
+                if store.generation.get() >= GENERATIONS {
+                    break;
+                }
+            }
+            if let Some(dir) = &traces {
+                let mut file = std::fs::File::create(dir.join(format!("store-{n:03}.jsonl"))).unwrap();
+                for line in lines {
+                    writeln!(file, "{line}").unwrap();
+                }
+            }
+        }
+    }
 }

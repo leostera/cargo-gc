@@ -84,6 +84,27 @@ jobs:
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
       # Release X.Y has its workspace at X.Y.0: this fails for a patch version.
       - run: python3 scripts/check-release-version.py "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"].removesuffix(".0"))')"
+  specs:
+    runs-on: ubuntu-latest
+    env:
+      SPOCK: v0.13.0
+      SPOCK_SHA256: 39376294f2be3d9941abfba63be657b356c8475687f0330fe99413e66aaba8d2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install spock
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/spock.tar.gz" "https://github.com/leostera/spock/releases/download/$SPOCK/spock-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SPOCK_SHA256  $RUNNER_TEMP/spock.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/spock.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: spock test specs/
+      # The real store's runs, checked step by step against specs/store.spock.
+      - run: CARGO_GC_SPOCK_TRACES="$RUNNER_TEMP/traces" cargo test --locked --bin cargo-gc the_store_follows_its_spec
+      - run: for trace in "$RUNNER_TEMP"/traces/*.jsonl; do spock trace specs/store.spock "$trace" --model traced; done
   semguard:
     runs-on: ubuntu-latest
     env:

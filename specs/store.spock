@@ -1,0 +1,216 @@
+// cargo-gc's generational store (crates/cargo-gc/src/store.rs): each run says what is on disk
+// and what it used, and the store answers what to remove. Removing too much only costs a
+// rebuild, but the store promises:
+//
+// - a run's own artifacts are never removed;
+// - without a size cap, an artifact a run used within the last `KEEP` generations is never
+//   removed;
+// - an artifact the current generation used is never removed, even over the size cap;
+// - only artifacts on disk are removed.
+//
+// Artifacts are 0..N, and artifact `a` takes `a + 1` bytes. Artifact 0 stands for an
+// incremental cache, which never starts a generation; the others are units. The store's test
+// `the_store_follows_its_spec` logs random runs of the real store for `spock trace`.
+
+const N: Int;
+const KEEP: Int;
+const DROP_UNUSED: Bool;
+const CAPPED: Bool;
+const MAX_BYTES: Int;
+const GENERATIONS: Int;
+
+type Artifact = 0..N;
+
+fn size(a: Artifact) -> Int {
+    a + 1
+}
+
+fn starts_generation(a: Artifact) -> Bool {
+    a != 0
+}
+
+fn total(artifacts: Set<Artifact>) -> Int {
+    if artifacts.len() == 0 {
+        0
+    } else {
+        size(artifacts.min()) + total(artifacts - {artifacts.min()})
+    }
+}
+
+fn oldest(artifacts: Set<Artifact>, stamps: Map<Artifact, Int>) -> Int {
+    { stamps[a] for a in artifacts }.min()
+}
+
+// The artifacts last used in generation `g`.
+fn generation_of(artifacts: Set<Artifact>, stamps: Map<Artifact, Int>, g: Int)
+    -> Set<Artifact>
+{
+    { a for a in artifacts if stamps[a] == g }
+}
+
+// `oldest_generations_over`: whole generations of `kept`, oldest first, until the rest fits.
+// The current generation is never dropped.
+fn over_cap(kept: Set<Artifact>, stamps: Map<Artifact, Int>, current: Int) -> Set<Artifact> {
+    if kept.len() == 0 || total(kept) <= MAX_BYTES || oldest(kept, stamps) >= current {
+        {}
+    } else {
+        generation_of(kept, stamps, oldest(kept, stamps))
+            | over_cap(
+                kept - generation_of(kept, stamps, oldest(kept, stamps)),
+                stamps,
+                current,
+            )
+    }
+}
+
+struct State {
+    generation: Int,
+    // Every artifact the store has seen on disk, and the newest generation that used it.
+    stamps: Map<Artifact, Int>,
+    // Artifacts adopted from disk that no run has used since.
+    unused: Set<Artifact>,
+    // What the last run's collection removed.
+    planned: Set<Artifact>,
+    // What was on disk at the last run, and what it used: not logged, so the spec works them
+    // out.
+    present: Set<Artifact>,
+    used: Set<Artifact>,
+    // The generation each artifact on disk was last used in, if a run used it.
+    last_used: Map<Artifact, Int>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            generation: 0,
+            stamps: {},
+            unused: {},
+            planned: {},
+            present: {},
+            used: {},
+            last_used: {},
+        }
+    }
+
+    // One `cargo gc` run: `observe`, `plan`, and `forget` what was removed.
+    action run(self, present: Set<Artifact>, used: Set<Artifact>) -> State {
+        require used <= present;
+        let seen = self.stamps.keys() & present;
+        let unused = self.unused & present;
+        let ever_used = seen - unused;
+        let advanced = any a in used { !(a in ever_used) && starts_generation(a) };
+        let current = if advanced { self.generation + 1 } else { self.generation };
+        let adopted_stamp = if current > 0 { current - 1 } else { 0 };
+        let stamps = {
+            a -> (if a in used {
+                current
+            } else {
+                if a in seen { self.stamps[a] } else { adopted_stamp }
+            })
+            for a in present
+        };
+        let adopted = present - seen - used;
+        let unused_now = (unused - used) | adopted;
+        let drop_unused = DROP_UNUSED && current > 0;
+        let unused_dropped = if drop_unused { unused_now } else { {} };
+        let aged = { a for a in present if current - stamps[a] >= KEEP } | unused_dropped;
+        let capped = if CAPPED { over_cap(present - aged, stamps, current) } else { {} };
+        let planned = aged | capped;
+        let last_used = {
+            a -> (if a in used { current } else { self.last_used[a] })
+            for a in { b for b in present if b in used || b in self.last_used.keys() }
+        };
+        Self {
+            generation: current,
+            stamps: { a -> stamps[a] for a in present - planned },
+            unused: unused_now - planned,
+            planned,
+            present,
+            used,
+            last_used: { a -> last_used[a] for a in last_used.keys() - planned },
+        }
+    }
+
+    action next(self) -> State {
+        any present in (0..N).subsets() {
+            any used in present.subsets() { self.run(present, used) }
+        }
+    }
+
+    fn removes_none_of_what_the_run_used(self, next: State) -> Bool {
+        (next.planned & next.used).len() == 0
+    }
+
+    fn removes_only_what_is_on_disk(self, next: State) -> Bool {
+        next.planned <= next.present
+    }
+
+    // Without a cap, what a run used is kept for `KEEP` generations, even as unused ones go.
+    fn keeps_what_recent_generations_used(self, next: State) -> Bool {
+        CAPPED || all a in next.planned {
+            !(a in self.last_used.keys())
+                || a in next.used
+                || next.generation - self.last_used[a] >= KEEP
+        }
+    }
+
+    fn keeps_what_the_current_generation_used(self, next: State) -> Bool {
+        all a in next.planned {
+            !(a in self.last_used.keys() && self.last_used[a] == next.generation)
+        }
+    }
+
+    fn stamps_are_at_most_the_generation(self) -> Bool {
+        all a in self.stamps.keys() { self.stamps[a] <= self.generation }
+    }
+
+    fn bounded(self) -> Bool {
+        self.generation <= GENERATIONS
+    }
+}
+
+model keep_two {
+    const N = 3;
+    const KEEP = 2;
+    const DROP_UNUSED = false;
+    const CAPPED = false;
+    const MAX_BYTES = 0;
+    const GENERATIONS = 4;
+    init = State::init;
+    next = State::next;
+    invariants = [State::stamps_are_at_most_the_generation];
+    step_properties = [
+        State::removes_none_of_what_the_run_used,
+        State::removes_only_what_is_on_disk,
+        State::keeps_what_recent_generations_used,
+        State::keeps_what_the_current_generation_used,
+    ];
+    constraints = [State::bounded];
+    deadlock = false;
+}
+
+// `--unused`: what no run used goes too, once there is a generation.
+model drop_unused {
+    ..keep_two;
+    const DROP_UNUSED = true;
+}
+
+// `--max-size`: past 3 bytes, the oldest generations go.
+model capped {
+    ..keep_two;
+    const KEEP = 4;
+    const CAPPED = true;
+    const MAX_BYTES = 3;
+}
+
+// What the store's test logs: `keep` 3, `--unused` and a cap of 5 bytes, over 4 artifacts,
+// for up to 5 generations.
+model traced {
+    ..keep_two;
+    const N = 4;
+    const KEEP = 3;
+    const DROP_UNUSED = true;
+    const CAPPED = true;
+    const MAX_BYTES = 5;
+    const GENERATIONS = 5;
+}

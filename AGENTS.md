@@ -27,6 +27,15 @@ Invariants that must hold (see src/store.rs and its property tests):
 - Cargo's stderr passes through byte for byte, except the log lines cargo-gc asked for.
 When changing the store, plant a bug on purpose and check the property tests catch it.
 
+specs/ holds spock specs (https://spock.leostera.dev): cargo_locks.spock, that cargo-gc
+never collects while a Cargo builds, and store.spock, the store's guarantees. Run
+`spock test specs/` whenever locking or the store changes, and check the real store against
+its spec: `CARGO_GC_SPOCK_TRACES=<dir> cargo test --bin cargo-gc the_store_follows_its_spec`,
+then `spock trace specs/store.spock <dir>/<trace>.jsonl --model traced` for each trace. If a
+trace diverges from the spec, fix the code, or update and re-check the spec first; never
+weaken an invariant to hide a bug. When the store or the locking changes, change its spec
+and its trace test in the same commit. CI's specs job runs all of this.
+
 Run `semguard check` (https://semguard.leostera.dev, rules in semguard.toml) before
 committing: it holds Rust, TypeScript, Python, workflows and manifests to their packs' rules,
 and CI fails on any finding. Fix a finding rather than baselining it; turn a rule off in
