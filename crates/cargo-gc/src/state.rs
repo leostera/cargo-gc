@@ -16,13 +16,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{ArtifactId, UnitId};
+use crate::layout::{self, ArtifactId, UnitId};
 use crate::outdated::PackageVersion;
 use crate::store::{Entry, Generation, Store};
 
@@ -41,11 +43,11 @@ impl GcDir {
     }
 
     pub fn exists(&self) -> bool {
-        self.root.is_dir()
+        layout::is_real_dir(&self.root)
     }
 
     pub fn create(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.root)
+        layout::create_real_dir(&self.root)
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -58,7 +60,9 @@ impl GcDir {
 
     /// Takes the state lock, waiting for another cargo-gc run to finish with it.
     pub fn lock(&self) -> io::Result<File> {
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(self.root.join("lock"))?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        let file = open_no_follow(&self.root.join("lock"), &mut options)?;
         file.lock()?;
         Ok(file)
     }
@@ -145,14 +149,20 @@ impl Loaded {
 }
 
 impl State {
-    /// Reads the state at `path`. A missing file is an empty state; an unreadable one is an
-    /// empty state and the reason.
+    /// Reads the state at `path`, without following a symlink. A missing file is an empty
+    /// state; an unreadable one is an empty state and the reason.
     pub fn load(path: &Path) -> Loaded {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let mut file = match open_no_follow(path, &mut options) {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Loaded::fresh(None),
             Err(err) => return Loaded::fresh(Some(Unreadable(err.to_string()))),
         };
+        let mut bytes = Vec::new();
+        if let Err(err) = file.read_to_end(&mut bytes) {
+            return Loaded::fresh(Some(Unreadable(err.to_string())));
+        }
         match serde_json::from_slice::<StateFile>(&bytes) {
             Ok(file) if file.version == FORMAT_VERSION => Loaded { state: State::from_file(file), unreadable: None },
             Ok(file) => Loaded::fresh(Some(Unreadable(format!("unknown format version {}", file.version)))),
@@ -216,10 +226,59 @@ impl State {
             outdated_checked: self.outdated_checked,
         };
         let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        let mut out = File::create(&tmp)?;
-        out.write_all(&bytes)?;
-        fs::rename(&tmp, path)
+        let TempFile { path: tmp, mut file } = create_temp_sibling(path)?;
+        let written = file.write_all(&bytes);
+        drop(file);
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// A newly created temporary file next to the target it will replace.
+struct TempFile {
+    path: PathBuf,
+    file: File,
+}
+
+/// Creates a new file next to `path` with `create_new(true)`, never following a symlink
+/// planted at the temporary name.
+fn create_temp_sibling(path: &Path) -> io::Result<TempFile> {
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let extension = if attempt == 0 { format!("json.tmp-{pid}") } else { format!("json.tmp-{pid}-{attempt}") };
+        let candidate = path.with_extension(extension);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok(TempFile { path: candidate, file }),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("could not create temporary file for {}", path.display())))
+}
+
+/// Opens `path` without following a symlink at its final component.
+fn open_no_follow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW);
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(io::Error::other(format!("{} is not a regular file", path.display()))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        options.open(path)
     }
 }
 
@@ -243,7 +302,9 @@ pub struct CargoLocks {
 pub fn try_lock_cargo(profile: &Path) -> io::Result<Option<CargoLocks>> {
     let mut held = Vec::new();
     for name in CARGO_LOCKS {
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(profile.join(name))?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let file = open_no_follow(&profile.join(name), &mut options)?;
         match file.try_lock() {
             Ok(()) => held.push(file),
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -336,5 +397,47 @@ mod tests {
         }
         drop(held);
         assert_eq!(fs::read(profile.join(".cargo-build-lock")).unwrap(), b"", "an empty lock file, as Cargo's");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_save_never_follows_a_symlink_at_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        let state_path = dir.path().join("state.json");
+        let planted = state_path.with_extension(format!("json.tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        State::default().save(&state_path).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        assert!(State::load(&state_path).unreadable.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_dir_and_locks_refuse_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("elsewhere");
+        fs::create_dir(&target_dir).unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir(&profile).unwrap();
+        std::os::unix::fs::symlink(&target_dir, profile.join(".cargo-gc")).unwrap();
+        let gc_dir = GcDir::of(&profile);
+        assert!(!gc_dir.exists());
+        assert!(gc_dir.create().is_err());
+
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, profile.join(".cargo-lock")).unwrap();
+        assert!(try_lock_cargo(&profile).is_err());
+
+        let real_gc = dir.path().join("real-gc");
+        fs::create_dir(&real_gc).unwrap();
+        std::os::unix::fs::symlink(&victim, real_gc.join("lock")).unwrap();
+        std::os::unix::fs::symlink(&victim, real_gc.join("state.json")).unwrap();
+        assert!(GcDir { root: real_gc.clone() }.lock().is_err());
+        assert!(State::load(&real_gc.join("state.json")).unreadable.is_some());
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
     }
 }

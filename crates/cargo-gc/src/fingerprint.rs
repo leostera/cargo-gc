@@ -43,8 +43,11 @@ pub fn read_all(profile: &Path, units: &[UnitId]) -> BTreeMap<UnitId, Fingerprin
 
 pub fn read(dir: &Path) -> Fingerprint {
     let Ok(entries) = layout::entries(dir) else { return Fingerprint::default() };
-    let mut names: Vec<String> =
-        entries.iter().filter_map(|entry| entry.file_name().to_str().map(str::to_owned)).collect();
+    let mut names: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .collect();
     names.sort();
     let Some(name) = names.iter().find(|name| names.contains(&format!("{name}.json"))) else {
         return Fingerprint::default();

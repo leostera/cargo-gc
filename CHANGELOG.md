@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Refuses to follow symlinks inside a profile directory (`incremental`, `build`,
+  `.fingerprint`, `deps`, `examples`, `.cargo-gc`, `.cargo-gc/trash`, lock files, state
+  files, and unit `out/` directories): a profile with a symlink there is skipped with a
+  warning, and nothing outside the build directory is read, written or removed
+  ([#3](https://github.com/leostera/cargo-gc/issues/3), reported by @Oldrich333).
+- Sizing artifacts (for `--max-size` and reporting) and emptying the trash now run across
+  multiple threads, and `Trash::take` renames before creating the trash directory
+  ([#2](https://github.com/leostera/cargo-gc/issues/2), by @cantoramann).
 - cargo-gc creates a Cargo lock file it does not find, and holds it too, rather than skipping
   it. In a separate `build-dir`, Cargo 1.99 and newer hold only `.cargo-build-lock`, which
   they create on their first build there. A build-dir an older Cargo left with only

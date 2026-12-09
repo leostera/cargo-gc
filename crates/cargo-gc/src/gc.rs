@@ -99,6 +99,7 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     if !layout::is_profile_dir(profile) {
         return Err(io::Error::other(format!("{} is not a directory Cargo builds into", profile.display())));
     }
+    layout::check_profile_dirs(profile)?;
     let gc_dir = GcDir::of(profile);
     if settings.dry_run {
         return dry_run(profile, &gc_dir, run, settings.retention);
@@ -574,14 +575,23 @@ fn remove_empty_package_dirs(profile: &Path, removed: &BTreeSet<ArtifactId>) {
 struct Trash {
     dir: PathBuf,
     next: std::cell::Cell<u64>,
+    verified: std::cell::Cell<bool>,
 }
 
 impl Trash {
     fn new(dir: PathBuf) -> Self {
-        Self { dir, next: std::cell::Cell::new(0) }
+        Self { dir, next: std::cell::Cell::new(0), verified: std::cell::Cell::new(false) }
     }
 
     fn take(&self, path: &Path) -> io::Result<()> {
+        if !self.verified.get() {
+            match fs::symlink_metadata(&self.dir) {
+                Ok(metadata) if metadata.is_dir() => self.verified.set(true),
+                Ok(_) => return Err(io::Error::other(format!("{} is not a real directory", self.dir.display()))),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         loop {
             let n = self.next.get();
             self.next.set(n + 1);
@@ -593,7 +603,8 @@ impl Trash {
                 Ok(()) => Ok(()),
                 // No trash yet, or it was removed: make it and move again.
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir_all(&self.dir)?;
+                    layout::create_real_dir(&self.dir)?;
+                    self.verified.set(true);
                     fs::rename(path, destination)
                 }
                 Err(err) => Err(err),
@@ -760,6 +771,89 @@ mod tests {
         measure(caches.iter(), &mut sizes);
         assert!(sizes[&caches[0].id].bytes > first && sizes[&caches[1].id].bytes > first);
         assert_eq!(sizes[&caches[2].id].bytes, first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_with_a_symlinked_subdirectory_is_refused() {
+        for sub in ["incremental", "build", ".fingerprint", "deps", "examples", ".cargo-gc", ".cargo-gc/trash"] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().join("debug");
+            let victim = dir.path().join("victim");
+            fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+            fs::create_dir_all(profile.join("build")).unwrap();
+            fs::create_dir_all(profile.join(".cargo-gc")).unwrap();
+            fs::write(profile.join(".cargo-lock"), b"").unwrap();
+            fs::create_dir_all(victim.join("my-documents")).unwrap();
+            fs::write(victim.join("my-documents/thesis.txt"), b"keep").unwrap();
+
+            let link = profile.join(sub);
+            if link.exists() {
+                fs::remove_dir_all(&link).unwrap();
+            }
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+            for dry_run in [false, true] {
+                let settings = Settings { retention: Retention::default(), dry_run };
+                let err = collect_profile(&profile, None, settings).expect_err(sub);
+                assert!(err.to_string().contains("not a real directory"), "{sub}: {err}");
+            }
+            assert!(victim.join("my-documents/thesis.txt").is_file(), "{sub}");
+            assert!(!victim.join("lock").exists(), "{sub}");
+            assert!(!victim.join("state.json").exists(), "{sub}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_profile_or_lock_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_profile = dir.path().join("real");
+        fs::create_dir_all(real_profile.join("build")).unwrap();
+        fs::write(real_profile.join(".cargo-lock"), b"").unwrap();
+        let linked_profile = dir.path().join("debug");
+        std::os::unix::fs::symlink(&real_profile, &linked_profile).unwrap();
+        let settings = Settings { retention: Retention::default(), dry_run: false };
+        let err = collect_profile(&linked_profile, None, settings).unwrap_err();
+        assert!(err.to_string().contains("not a real directory"), "{err}");
+
+        // A symlink at a Cargo lock or state file is refused too.
+        for file in [".cargo-lock", ".cargo-build-lock", ".cargo-gc/lock", ".cargo-gc/state.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().join("debug");
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, b"precious").unwrap();
+            fs::create_dir_all(profile.join("build")).unwrap();
+            fs::create_dir_all(profile.join(".cargo-gc")).unwrap();
+            fs::write(profile.join(".cargo-lock"), b"").unwrap();
+            let link = profile.join(file);
+            if link.exists() {
+                fs::remove_file(&link).unwrap();
+            }
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let err = collect_profile(&profile, None, settings).expect_err(file);
+            assert!(err.to_string().contains("not a regular file"), "{file}: {err}");
+            assert_eq!(fs::read(&victim).unwrap(), b"precious", "{file}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_refuses_a_symlinked_trash_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::create_dir_all(victim.join("precious")).unwrap();
+        fs::write(victim.join("precious/file.txt"), b"keep").unwrap();
+        let trash_link = dir.path().join("trash");
+        std::os::unix::fs::symlink(&victim, &trash_link).unwrap();
+        let item = dir.path().join("item");
+        fs::write(&item, b"x").unwrap();
+
+        let trash = Trash::new(trash_link);
+        assert!(trash.take(&item).is_err());
+        assert!(trash.empty().is_err());
+        assert!(item.is_file());
+        assert!(victim.join("precious/file.txt").is_file());
     }
 
     #[test]

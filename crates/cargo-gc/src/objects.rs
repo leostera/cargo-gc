@@ -134,9 +134,15 @@ fn scan_split(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
         }
     }
     let found = layout::parallel_map(&unit_dirs, |UnitDir { unit, dir }| -> io::Result<Option<UnitObjects>> {
+        if !layout::is_real_dir(dir) || !layout::is_real_dir(&dir.join("fingerprint")) {
+            return Ok(None);
+        }
         let Some(invoked) = modified(&dir.join("fingerprint").join("invoked.timestamp")) else { return Ok(None) };
         let mut files = Vec::new();
         for entry in layout::entries(&dir.join("out"))? {
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
             if let Some(name) = entry.file_name().to_str().and_then(ObjectName::parse) {
                 files.push(ObjectFile { path: entry.path(), name });
             }
@@ -160,6 +166,9 @@ fn scan_flat(profile: &Path, scope: Scope) -> io::Result<Vec<UnitObjects>> {
     let mut files: BTreeMap<UnitHash, Vec<ObjectFile>> = BTreeMap::new();
     for dir in ["deps", "examples"] {
         for entry in layout::entries(&profile.join(dir))? {
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
             let Some(name) = entry.file_name().to_str().and_then(ObjectName::parse) else { continue };
             let Some(hash) = name.unit_hash.clone() else { continue };
             if wanted.as_ref().is_some_and(|wanted| !wanted.contains(&hash)) {
@@ -362,5 +371,22 @@ mod tests {
         assert_eq!(freed_bytes(&[&one]), 0);
         assert_eq!(freed_bytes(&[&one, &linked]), size(&one));
         assert_eq!(freed_bytes(&[&one, &alone]), size(&alone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_refuses_a_symlinked_unit_out_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let unit_dir = profile.join("build/app/0123456789abcdef");
+        fs::create_dir_all(unit_dir.join("fingerprint")).unwrap();
+        fs::write(unit_dir.join("fingerprint/invoked.timestamp"), b"").unwrap();
+        let victim = dir.path().join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("app.cgu.0aaa.rcgu.o"), b"old").unwrap();
+        fs::write(victim.join("app.cgu.0bbb.rcgu.o"), b"new").unwrap();
+        std::os::unix::fs::symlink(&victim, unit_dir.join("out")).unwrap();
+
+        assert!(scan(&profile, Scope::All).is_err());
     }
 }

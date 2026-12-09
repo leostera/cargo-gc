@@ -572,3 +572,64 @@ fn a_directory_a_program_names_in_its_output_is_left_alone() {
     assert!(!elsewhere.join(".cargo-gc").exists());
     assert!(project.profile().join(".cargo-gc").is_dir(), "the build directory is still collected");
 }
+
+/// A symlink at `<profile>/incremental` or `<profile>/.cargo-gc` must never make cargo-gc
+/// read, write or delete outside the build directory (#3).
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_incremental_or_cargo_gc_skips_the_profile_and_leaves_the_target_alone() {
+    // 1. `<profile>/incremental` is a symlink to another directory.
+    let project = Project::new();
+    project.cargo(&["build"]).ok();
+    let victim = project.path().join("victim");
+    fs::create_dir_all(victim.join("my-documents")).unwrap();
+    fs::write(victim.join("my-documents/thesis.txt"), "keep\n").unwrap();
+    let incremental = project.profile().join("incremental");
+    if incremental.exists() {
+        fs::rename(&incremental, project.profile().join("incremental.real")).unwrap();
+    }
+    std::os::unix::fs::symlink(&victim, &incremental).unwrap();
+
+    let run = project.cargo_gc(&["-v", "build"]).ok();
+    assert!(run.stderr().contains("warning: cargo-gc: could not collect"), "{}", run.stderr());
+    assert!(victim.join("my-documents/thesis.txt").is_file(), "victim removed:\n{}", run.stderr());
+    assert!(!project.profile().join(".cargo-gc").exists());
+
+    let dry = project.cargo_gc(&["--dry-run"]);
+    assert!(!dry.0.status.success(), "{}", dry.stderr());
+    assert!(dry.stderr().contains("not a real directory"), "{}", dry.stderr());
+    assert!(victim.join("my-documents/thesis.txt").is_file());
+
+    // 2. `<profile>/.cargo-gc` is a symlink to another directory with its own `trash/`.
+    let project = Project::new();
+    project.cargo(&["build"]).ok();
+    let elsewhere = project.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("trash/precious")).unwrap();
+    fs::write(elsewhere.join("trash/precious/file.txt"), "keep\n").unwrap();
+    fs::create_dir_all(project.profile().join("incremental/stale-0abc")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.profile().join(".cargo-gc")).unwrap();
+
+    let run = project.cargo_gc(&["-v", "build"]).ok();
+    assert!(run.stderr().contains("warning: cargo-gc: could not collect"), "{}", run.stderr());
+    assert!(elsewhere.join("trash/precious/file.txt").is_file(), "elsewhere/trash removed:\n{}", run.stderr());
+    assert!(!elsewhere.join("lock").exists());
+    assert!(!elsewhere.join("state.json").exists());
+}
+
+/// Symlinking the target directory itself (`CARGO_TARGET_DIR`) still collects real profiles
+/// inside it.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_target_directory_is_still_collected() {
+    let project = Project::new();
+    let real_target = project.path().join("real-target");
+    fs::create_dir(&real_target).unwrap();
+    std::os::unix::fs::symlink(&real_target, project.path().join("target")).unwrap();
+
+    project.cargo_gc(&["--keep", "1", "build"]).ok();
+    let run = project.cargo_gc(&["--keep", "1", "build", "--features", "extra"]).ok();
+    assert!(run.stderr().contains("Collected"), "{}", run.stderr());
+    assert_eq!(project.units("dep"), 1);
+    let standalone = project.cargo_gc(&["--dry-run"]).ok();
+    assert!(standalone.stderr().contains("generation 2"), "{}", standalone.stderr());
+}

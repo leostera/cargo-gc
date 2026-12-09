@@ -70,7 +70,8 @@ fingerprint, and rebuilds whatever is missing.
 - Only units and incremental caches it recognizes are touched, and inside units it keeps,
   only object files of earlier rustc invocations: never uplifted binaries, `target/doc`,
   scratch directories such as the `target/tmp` that tests write, or anything else in
-  `target/`.
+  `target/`. Symlinks inside a profile directory are never followed: a profile with a symlink
+  at one of Cargo's or cargo-gc's directories or lock files is skipped with a warning.
 - What cargo-gc knows is kept in `<profile>/.cargo-gc/`. If that is lost or unreadable,
   cargo-gc starts over: it adopts what is on disk and removes nothing until it has seen
   generations of its own.
