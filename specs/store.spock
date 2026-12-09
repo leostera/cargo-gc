@@ -98,7 +98,8 @@ impl State {
         let seen = self.stamps.keys() & present;
         let unused = self.unused & present;
         let ever_used = seen - unused;
-        let advanced = any a in used { !(a in ever_used) && starts_generation(a) };
+        let new_units = { a for a in used if !(a in ever_used) && starts_generation(a) };
+        let advanced = new_units.len() > 0;
         let current = if advanced { self.generation + 1 } else { self.generation };
         let adopted_stamp = if current > 0 { current - 1 } else { 0 };
         let stamps = {

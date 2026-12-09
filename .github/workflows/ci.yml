@@ -108,8 +108,8 @@ jobs:
   semguard:
     runs-on: ubuntu-latest
     env:
-      SEMGUARD: v0.7
-      SEMGUARD_SHA256: 6f78ae22055630ec1800e0be61bcff3796c6b23a9f3a8d50d54dba719e208024
+      SEMGUARD: v0.8
+      SEMGUARD_SHA256: 6767ea85fa9f48759029c7905f77a1cff9ac4d7bb482cd35b6e538631a7fca15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install semguard
