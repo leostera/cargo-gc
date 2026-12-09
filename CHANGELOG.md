@@ -7,6 +7,7 @@
   files, and unit `out/` directories): a profile with a symlink there is skipped with a
   warning, and nothing outside the build directory is read, written or removed
   ([#3](https://github.com/leostera/cargo-gc/issues/3), reported by @Oldrich333).
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0650, also noted in #3).
 - Sizing artifacts (for `--max-size` and reporting) and emptying the trash now run across
   multiple threads, and `Trash::take` renames before creating the trash directory
   ([#2](https://github.com/leostera/cargo-gc/issues/2), by @cantoramann).
