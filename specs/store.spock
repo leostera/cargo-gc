@@ -38,14 +38,12 @@ fn total(artifacts: Set<Artifact>) -> Int {
 }
 
 fn oldest(artifacts: Set<Artifact>, stamps: Map<Artifact, Int>) -> Int {
-    { stamps[a] for a in artifacts }.min()
+    {stamps[a] for a in artifacts}.min()
 }
 
 // The artifacts last used in generation `g`.
-fn generation_of(artifacts: Set<Artifact>, stamps: Map<Artifact, Int>, g: Int)
-    -> Set<Artifact>
-{
-    { a for a in artifacts if stamps[a] == g }
+fn generation_of(artifacts: Set<Artifact>, stamps: Map<Artifact, Int>, g: Int) -> Set<Artifact> {
+    {a for a in artifacts if stamps[a] == g}
 }
 
 // `oldest_generations_over`: whole generations of `kept`, oldest first, until the rest fits.
@@ -54,12 +52,11 @@ fn over_cap(kept: Set<Artifact>, stamps: Map<Artifact, Int>, current: Int) -> Se
     if kept.len() == 0 || total(kept) <= MAX_BYTES || oldest(kept, stamps) >= current {
         {}
     } else {
-        generation_of(kept, stamps, oldest(kept, stamps))
-            | over_cap(
-                kept - generation_of(kept, stamps, oldest(kept, stamps)),
-                stamps,
-                current,
-            )
+        generation_of(kept, stamps, oldest(kept, stamps)) | over_cap(
+            kept - generation_of(kept, stamps, oldest(kept, stamps)),
+            stamps,
+            current,
+        )
     }
 }
 
@@ -98,43 +95,48 @@ impl State {
         let seen = self.stamps.keys() & present;
         let unused = self.unused & present;
         let ever_used = seen - unused;
-        let new_units = { a for a in used if !(a in ever_used) && starts_generation(a) };
-        let advanced = new_units.len() > 0;
+        let advanced = exists a in used {
+            !(a in ever_used) && starts_generation(a)
+        };
         let current = if advanced { self.generation + 1 } else { self.generation };
         let adopted_stamp = if current > 0 { current - 1 } else { 0 };
         let stamps = {
-            a -> (if a in used {
-                current
-            } else {
-                if a in seen { self.stamps[a] } else { adopted_stamp }
-            })
-            for a in present
+            a -> (
+                if a in used {
+                    current
+                } else {
+                    if a in seen { self.stamps[a] } else { adopted_stamp }
+                }
+            ) for a in present
         };
         let adopted = present - seen - used;
         let unused_now = (unused - used) | adopted;
         let drop_unused = DROP_UNUSED && current > 0;
         let unused_dropped = if drop_unused { unused_now } else { {} };
-        let aged = { a for a in present if current - stamps[a] >= KEEP } | unused_dropped;
+        let aged = {a for a in present if current - stamps[a] >= KEEP} | unused_dropped;
         let capped = if CAPPED { over_cap(present - aged, stamps, current) } else { {} };
         let planned = aged | capped;
         let last_used = {
-            a -> (if a in used { current } else { self.last_used[a] })
-            for a in { b for b in present if b in used || b in self.last_used.keys() }
+            a -> (if a in used { current } else { self.last_used[a] }) for a in {
+                b for b in present if b in used || b in self.last_used.keys()
+            }
         };
         Self {
             generation: current,
-            stamps: { a -> stamps[a] for a in present - planned },
+            stamps: {a -> stamps[a] for a in present - planned},
             unused: unused_now - planned,
             planned,
             present,
             used,
-            last_used: { a -> last_used[a] for a in last_used.keys() - planned },
+            last_used: {a -> last_used[a] for a in last_used.keys() - planned},
         }
     }
 
     action next(self) -> State {
         any present in (0..N).subsets() {
-            any used in present.subsets() { self.run(present, used) }
+            any used in present.subsets() {
+                self.run(present, used)
+            }
         }
     }
 
@@ -148,10 +150,11 @@ impl State {
 
     // Without a cap, what a run used is kept for `KEEP` generations, even as unused ones go.
     fn keeps_what_recent_generations_used(self, next: State) -> Bool {
-        CAPPED || all a in next.planned {
+        CAPPED
+        || all a in next.planned {
             !(a in self.last_used.keys())
-                || a in next.used
-                || next.generation - self.last_used[a] >= KEEP
+            || a in next.used
+            || next.generation - self.last_used[a] >= KEEP
         }
     }
 
@@ -162,7 +165,9 @@ impl State {
     }
 
     fn stamps_are_at_most_the_generation(self) -> Bool {
-        all a in self.stamps.keys() { self.stamps[a] <= self.generation }
+        all a in self.stamps.keys() {
+            self.stamps[a] <= self.generation
+        }
     }
 
     fn bounded(self) -> Bool {
