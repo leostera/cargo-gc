@@ -149,6 +149,7 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     let planned: Vec<ArtifactId> = removals.iter().map(|removal| removal.artifact.clone()).collect();
     let removed = move_to_trash(&planned, &disk, &trash, &mut warnings);
     let (superseded, all_superseded_removed) = remove_superseded(superseded, &mut warnings);
+    remove_empty_package_dirs(profile, &removed);
     drop(cargo_locks);
     if all_superseded_removed {
         state.observed_at = Some(looked_at);
@@ -162,7 +163,6 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     if let Err(err) = trash.empty() {
         warnings.push(format!("could not empty {}: {err}", trash.dir.display()));
     }
-    remove_empty_package_dirs(profile, &removed);
     Ok(report(removals, superseded, disk.len() - removed.len(), false, warnings))
 }
 
