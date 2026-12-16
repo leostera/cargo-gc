@@ -1601,4 +1601,151 @@ mod tests {
         assert!(!old_obj.exists(), "superseded object was missed after backward clock skew");
         assert!(cur_obj.exists(), "current object must remain");
     }
+    #[test]
+    fn extra_caches_are_collected_in_the_same_run_when_aging_removes_units() {
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let lockfile = dir.path().join("Cargo.lock");
+        fs::write(&lockfile, "version = 4\n\n[[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let now = SystemTime::now();
+        let t0 = now - Duration::from_secs(120);
+        let t1 = now - Duration::from_secs(60);
+        let t2 = now - Duration::from_secs(30);
+
+        let write_unit = |hash: &str, hex: &str, mtime: SystemTime| {
+            let fp = profile.join("build/foo").join(hash).join("fingerprint");
+            fs::create_dir_all(&fp).unwrap();
+            fs::write(fp.join("lib-foo"), hex).unwrap();
+            fs::write(fp.join("lib-foo.json"), r#"{"rustc":7,"deps":[]}"#).unwrap();
+            fs::File::create(fp.join("invoked.timestamp")).unwrap().set_modified(mtime).unwrap();
+        };
+
+        let u1_id = UnitId {
+            layout: layout::Layout::Split,
+            package: "foo".into(),
+            hash: layout::UnitHash::parse("1111111111111111").unwrap(),
+        };
+        let u2_id = UnitId {
+            layout: layout::Layout::Split,
+            package: "foo".into(),
+            hash: layout::UnitHash::parse("2222222222222222").unwrap(),
+        };
+        let foo_pkg = PackageVersion { name: "foo".into(), version: "0.1.0".into() };
+        let keep8 = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+
+        // Gen 1: u1 + older cache foo-c1
+        write_unit("1111111111111111", "0100000000000000", t0);
+        let c1 = profile.join("incremental/foo-c1");
+        fs::create_dir_all(&c1).unwrap();
+        fs::File::open(&c1).unwrap().set_modified(t0).unwrap();
+        let run1 = RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(u1_id.clone()), ArtifactId::Incremental("foo-c1".into())]),
+            packages: BTreeMap::from([(u1_id.clone(), foo_pkg.clone())]),
+            lockfiles: BTreeSet::from([lockfile.clone()]),
+            started_at: t0 + Duration::from_secs(1),
+        };
+        collect_profile(&profile, Some(&run1), keep8).unwrap();
+
+        // Gen 2: u2 + newer cache foo-c2 (keeping foo-c1 stamped at gen 2 so only ExtraCache can remove it).
+        // This warms `state.outdated_checked` for the current disk set.
+        write_unit("2222222222222222", "0200000000000000", t1);
+        let c2 = profile.join("incremental/foo-c2");
+        fs::create_dir_all(&c2).unwrap();
+        fs::File::open(&c2).unwrap().set_modified(t2).unwrap();
+        let run2 = RunEvidence {
+            used: BTreeSet::from([
+                ArtifactId::Unit(u2_id.clone()),
+                ArtifactId::Incremental("foo-c1".into()),
+                ArtifactId::Incremental("foo-c2".into()),
+            ]),
+            packages: BTreeMap::from([(u2_id, foo_pkg)]),
+            lockfiles: BTreeSet::from([lockfile]),
+            started_at: t2 + Duration::from_secs(1),
+        };
+        collect_profile(&profile, Some(&run2), keep8).unwrap();
+
+        // Standalone `--keep 1` ages out u1, leaving only 1 `foo` unit. `foo-c1` is now an extra
+        // cache and must be removed in the same run rather than skipped by `outdated_checked`.
+        let keep1 = Settings {
+            retention: Retention { keep: NonZeroU64::new(1).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+        collect_profile(&profile, None, keep1).unwrap();
+
+        assert!(!profile.join("build/foo/1111111111111111").exists(), "u1 should have aged out");
+        assert!(!c1.exists(), "extra cache foo-c1 was skipped by outdated_checked when u1 aged out");
+        assert!(c2.is_dir(), "newer cache foo-c2 must remain");
+    }
+
+    #[test]
+    fn outdated_checked_invalidates_when_a_unit_fingerprint_is_written_in_place() {
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let lockfile = dir.path().join("Cargo.lock");
+        fs::write(
+            &lockfile,
+            "version = 4\n\n[[package]]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let now = SystemTime::now();
+        let t0 = now - Duration::from_secs(120);
+        let t1 = now - Duration::from_secs(30);
+
+        let foo_fp = profile.join("build/foo/1111111111111111/fingerprint");
+        fs::create_dir_all(&foo_fp).unwrap();
+        fs::write(foo_fp.join("lib-foo"), "0100000000000000").unwrap();
+        fs::write(foo_fp.join("lib-foo.json"), r#"{"rustc":7,"deps":[]}"#).unwrap();
+        fs::File::create(foo_fp.join("invoked.timestamp")).unwrap().set_modified(t0).unwrap();
+
+        // `pending` has `invoked.timestamp` from an earlier failed build, but no `.json` yet.
+        let pending_dir = profile.join("build/app/3333333333333333");
+        let pending_fp = pending_dir.join("fingerprint");
+        fs::create_dir_all(&pending_fp).unwrap();
+        fs::File::create(pending_fp.join("invoked.timestamp")).unwrap().set_modified(t0).unwrap();
+
+        let foo_id = UnitId {
+            layout: layout::Layout::Split,
+            package: "foo".into(),
+            hash: layout::UnitHash::parse("1111111111111111").unwrap(),
+        };
+        let keep8 = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+        let run = RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(foo_id.clone())]),
+            packages: BTreeMap::from([(foo_id, PackageVersion { name: "foo".into(), version: "0.1.0".into() })]),
+            lockfiles: BTreeSet::from([lockfile]),
+            started_at: t0 + Duration::from_secs(1),
+        };
+        // Warms `state.outdated_checked` while `pending` has no `.json` yet.
+        collect_profile(&profile, Some(&run), keep8).unwrap();
+
+        // Now `pending`'s fingerprint is written in place with an outdated toolchain (`rustc: 999`)
+        // and updated timestamp, without changing the set of UnitIds on disk.
+        fs::write(pending_fp.join("bin-app"), "0300000000000000").unwrap();
+        fs::write(pending_fp.join("bin-app.json"), r#"{"rustc":999,"deps":[]}"#).unwrap();
+        fs::File::create(pending_fp.join("invoked.timestamp")).unwrap().set_modified(t1).unwrap();
+
+        collect_profile(&profile, None, keep8).unwrap();
+        assert!(
+            !pending_dir.exists(),
+            "in-place fingerprint update was ignored because outdated_checked digest omitted modified timestamps"
+        );
+    }
 }
