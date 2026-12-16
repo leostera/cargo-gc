@@ -1336,6 +1336,136 @@ mod tests {
     }
 
     #[test]
+    fn max_size_excludes_superseded_objects_and_invalidates_cached_unit_size() {
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+        let now = SystemTime::now();
+        let t0 = now - Duration::from_secs(100);
+        let t1 = now - Duration::from_secs(60);
+
+        let gen1_dir = profile.join("build/gen1/1111111111111111");
+        fs::create_dir_all(gen1_dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(gen1_dir.join("out")).unwrap();
+        fs::File::create(gen1_dir.join("fingerprint/invoked.timestamp")).unwrap().set_modified(t0).unwrap();
+        fs::write(gen1_dir.join("out/libgen1-1111111111111111.rlib"), vec![b'a'; 64 * 1024]).unwrap();
+
+        let gen1_id = ArtifactId::Unit(UnitId {
+            layout: layout::Layout::Split,
+            package: "gen1".into(),
+            hash: layout::UnitHash::parse("1111111111111111").unwrap(),
+        });
+        let run1 = RunEvidence {
+            used: BTreeSet::from([gen1_id.clone()]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at: t0,
+        };
+        let uncapped = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+        collect_profile(&profile, Some(&run1), uncapped).unwrap();
+
+        // Generation 2: `app` is compiled after run1, with 64 KiB current + 192 KiB superseded.
+        let t2 = SystemTime::now() + Duration::from_secs(1);
+        let app_dir = profile.join("build/app/2222222222222222");
+        fs::create_dir_all(app_dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(app_dir.join("out")).unwrap();
+        fs::File::create(app_dir.join("fingerprint/invoked.timestamp")).unwrap().set_modified(t2).unwrap();
+        let old_obj = app_dir.join("out/app.cgu1.old1.rcgu.o");
+        let cur_obj = app_dir.join("out/app.cgu1.cur1.rcgu.o");
+        fs::write(&old_obj, vec![b'o'; 192 * 1024]).unwrap();
+        fs::File::options().write(true).open(&old_obj).unwrap().set_modified(t1).unwrap();
+        fs::write(&cur_obj, vec![b'c'; 64 * 1024]).unwrap();
+        fs::File::options().write(true).open(&cur_obj).unwrap().set_modified(t2 + Duration::from_secs(1)).unwrap();
+
+        let live_bytes = disk_usage(&gen1_dir) + disk_usage(&app_dir) - disk_usage(&old_obj);
+        let cap = live_bytes + 32 * 1024;
+        assert!(disk_usage(&gen1_dir) + disk_usage(&app_dir) > cap);
+
+        let app_id = ArtifactId::Unit(UnitId {
+            layout: layout::Layout::Split,
+            package: "app".into(),
+            hash: layout::UnitHash::parse("2222222222222222").unwrap(),
+        });
+        let run2 = RunEvidence {
+            used: BTreeSet::from([app_id.clone()]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at: t2,
+        };
+        let capped = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: Some(cap), drop_unused: false },
+            dry_run: false,
+        };
+        let report = collect_profile(&profile, Some(&run2), capped).unwrap();
+
+        // Removing the 192 KiB superseded object already brings the profile under `cap`, so `gen1`
+        // must not be evicted.
+        assert!(!old_obj.exists(), "superseded object should have been deleted");
+        assert!(gen1_dir.is_dir(), "valid gen1 was evicted only because superseded objects were counted");
+        assert!(report.removals.is_empty(), "expected no unit removals, got {:?}", report.removals);
+
+        // And the cached size of `app` in state.json must not stay stuck at the bloated pre-deletion
+        // size: a subsequent capped run must see its actual post-deletion size.
+        let saved = State::load(&GcDir::of(&profile).state_file()).state;
+        if let Some(cached) = saved.sizes.get(&app_id) {
+            assert_eq!(cached.bytes, disk_usage(&app_dir), "state.sizes kept bloated pre-deletion size");
+        }
+    }
+
+    #[test]
+    fn busy_run_does_not_cache_mid_build_unit_sizes() {
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        let lock_path = profile.join(".cargo-lock");
+        fs::write(&lock_path, b"").unwrap();
+
+        // Simulate Cargo holding `.cargo-lock` mid-build: `invoked.timestamp` exists, output does not yet.
+        let cargo_lock = fs::File::options().read(true).write(true).open(&lock_path).unwrap();
+        cargo_lock.lock().unwrap();
+        let t0 = SystemTime::now() - Duration::from_secs(5);
+        let unit_dir = profile.join("build/app/1111111111111111");
+        fs::create_dir_all(unit_dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(unit_dir.join("out")).unwrap();
+        fs::File::create(unit_dir.join("fingerprint/invoked.timestamp")).unwrap().set_modified(t0).unwrap();
+
+        let capped = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: Some(1024), drop_unused: false },
+            dry_run: false,
+        };
+        collect_profile(&profile, None, capped).unwrap();
+
+        // Cargo finishes compiling and writes the 128 KiB rlib without changing `invoked.timestamp`.
+        fs::write(unit_dir.join("out/libapp-1111111111111111.rlib"), vec![b'x'; 128 * 1024]).unwrap();
+        drop(cargo_lock);
+
+        let app_id = ArtifactId::Unit(UnitId {
+            layout: layout::Layout::Split,
+            package: "app".into(),
+            hash: layout::UnitHash::parse("1111111111111111").unwrap(),
+        });
+        let saved = State::load(&GcDir::of(&profile).state_file()).state;
+        if let Some(cached) = saved.sizes.get(&app_id) {
+            assert_eq!(
+                cached.bytes,
+                disk_usage(&unit_dir),
+                "busy run persisted partial mid-build size into state.sizes"
+            );
+        }
+    }
+
+    #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
         let dir = tempfile::tempdir().unwrap();
         let (kept, gone) = (dir.path().join("kept.lock"), dir.path().join("gone.lock"));
