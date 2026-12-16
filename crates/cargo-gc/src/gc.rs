@@ -1515,4 +1515,85 @@ mod tests {
         let mut state = state_with(&[(&lock, &[7]), (&other, &[])]);
         assert_eq!(state.current().rustc, None);
     }
+    #[test]
+    fn backward_clock_skew_does_not_drop_fresh_cache_or_miss_superseded_objects() {
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+        let app_dir = profile.join("build/app/1111111111111111");
+        fs::create_dir_all(app_dir.join("fingerprint")).unwrap();
+        fs::create_dir_all(app_dir.join("out")).unwrap();
+        let ts = app_dir.join("fingerprint/invoked.timestamp");
+        let t0 = SystemTime::now() - Duration::from_secs(30);
+        fs::File::create(&ts).unwrap().set_modified(t0).unwrap();
+
+        let app_id = ArtifactId::Unit(UnitId {
+            layout: layout::Layout::Split,
+            package: "app".into(),
+            hash: layout::UnitHash::parse("1111111111111111").unwrap(),
+        });
+        let run1 = RunEvidence {
+            used: BTreeSet::from([app_id.clone()]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at: t0,
+        };
+        let settings = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+        collect_profile(&profile, Some(&run1), settings).unwrap();
+
+        // Simulate a backward NTP clock step: the saved `observed_at` is now 2 minutes ahead of
+        // `SystemTime::now()`.
+        let gc_dir = GcDir::of(&profile);
+        let mut skewed = State::load(&gc_dir.state_file()).state;
+        skewed.observed_at = Some(SystemTime::now() + Duration::from_secs(120));
+        skewed.save(&gc_dir.state_file()).unwrap();
+
+        // A wrapped build runs after the clock step: recompiles `app` (leaving a superseded
+        // `.rcgu.o`) and writes a brand-new incremental cache.
+        let started_at = SystemTime::now() - Duration::from_secs(2);
+        let t_inv = SystemTime::now() - Duration::from_secs(1);
+        fs::File::create(&ts).unwrap().set_modified(t_inv).unwrap();
+        let old_obj = app_dir.join("out/app.cgu1.old1.rcgu.o");
+        let cur_obj = app_dir.join("out/app.cgu1.cur1.rcgu.o");
+        fs::write(&old_obj, b"old").unwrap();
+        fs::File::options().write(true).open(&old_obj).unwrap().set_modified(t_inv - Duration::from_secs(5)).unwrap();
+        fs::write(&cur_obj, b"cur").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cur_obj)
+            .unwrap()
+            .set_modified(t_inv + Duration::from_millis(50))
+            .unwrap();
+
+        let fresh_cache = profile.join("incremental/app-fresh1");
+        fs::create_dir_all(&fresh_cache).unwrap();
+
+        let run2 = RunEvidence {
+            used: BTreeSet::from([app_id]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at,
+        };
+        let drop_unused = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: true },
+            dry_run: false,
+        };
+        collect_profile(&profile, Some(&run2), drop_unused).unwrap();
+
+        assert!(
+            fresh_cache.is_dir(),
+            "fresh incremental cache written by this build was deleted after backward clock skew"
+        );
+        assert!(!old_obj.exists(), "superseded object was missed after backward clock skew");
+        assert!(cur_obj.exists(), "current object must remain");
+    }
+
 }
