@@ -1159,6 +1159,86 @@ mod tests {
     }
 
     #[test]
+    fn empty_package_dirs_are_not_removed_after_cargo_locks_are_released() {
+        use std::fs::{File, TryLockError};
+        use std::num::NonZeroU64;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let stale_pkg = profile.join("build/stale_pkg");
+        let stale_unit = stale_pkg.join("0123456789abcdef");
+        fs::create_dir_all(stale_unit.join("fingerprint")).unwrap();
+        fs::write(stale_unit.join("fingerprint/invoked.timestamp"), b"").unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+
+        // Populate trash with enough files that `trash.empty()` takes noticeable time after
+        // `cargo_locks` are dropped, widening the window for a waiting Cargo build.
+        let pre_trash = profile.join(".cargo-gc/trash/pre-0");
+        fs::create_dir_all(&pre_trash).unwrap();
+        for i in 0..1500 {
+            fs::write(pre_trash.join(format!("f-{i}")), b"x").unwrap();
+        }
+
+        // Seed state at generation 1 with `stale_pkg` adopted (gen 0), so `--keep 1` removes it.
+        let live_unit = profile.join("build/live_pkg/fedcba9876543210");
+        fs::create_dir_all(live_unit.join("fingerprint")).unwrap();
+        fs::write(live_unit.join("fingerprint/invoked.timestamp"), b"").unwrap();
+        let live_id = ArtifactId::Unit(UnitId {
+            layout: layout::Layout::Split,
+            package: "live_pkg".into(),
+            hash: layout::UnitHash::parse("fedcba9876543210").unwrap(),
+        });
+        let run = RunEvidence {
+            used: BTreeSet::from([live_id]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at: SystemTime::now(),
+        };
+        let settings = Settings {
+            retention: Retention { keep: NonZeroU64::new(1).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+
+        let lock_path = profile.join(".cargo-lock");
+        let pkg_for_cargo = stale_pkg.clone();
+        let started = Arc::new(Barrier::new(2));
+        let cargo_done = Arc::new(Barrier::new(2));
+        let started_t = Arc::clone(&started);
+        let cargo_done_t = Arc::clone(&cargo_done);
+
+        // Simulated concurrent Cargo: waits until `collect_profile` holds `.cargo-lock`, then
+        // blocks on `.cargo-lock` so it acquires it immediately upon `drop(cargo_locks)` and
+        // creates `build/stale_pkg` as a new build would.
+        let cargo = std::thread::spawn(move || {
+            let file = File::options().read(true).write(true).open(&lock_path).unwrap();
+            started_t.wait();
+            loop {
+                match file.try_lock() {
+                    Err(TryLockError::WouldBlock) => break,
+                    Ok(()) => {
+                        file.unlock().unwrap();
+                        std::thread::yield_now();
+                    }
+                    Err(TryLockError::Error(err)) => panic!("{err}"),
+                }
+            }
+            file.lock().unwrap();
+            fs::create_dir_all(&pkg_for_cargo).unwrap();
+            // Hold `.cargo-lock` until `collect_profile` finishes.
+            cargo_done_t.wait();
+            assert!(pkg_for_cargo.is_dir(), "cargo-gc deleted build/stale_pkg while Cargo held .cargo-lock");
+            drop(file);
+        });
+
+        started.wait();
+        let report = collect_profile(&profile, Some(&run), settings).unwrap();
+        assert_eq!(report.removals.len(), 1);
+        cargo_done.wait();
+        cargo.join().unwrap();
+    }
+
+    #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
         let dir = tempfile::tempdir().unwrap();
         let (kept, gone) = (dir.path().join("kept.lock"), dir.path().join("gone.lock"));
