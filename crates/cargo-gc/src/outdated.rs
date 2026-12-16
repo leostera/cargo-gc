@@ -65,12 +65,32 @@ impl Current {
     }
 }
 
+/// Outdated units ordered for crash-safe removal: dependents before the dependencies that
+/// caused them to be outdated, plus the outdated dependents of each unit.
+#[derive(Debug, Clone, Default)]
+pub struct OutdatedPlan<K> {
+    pub order: Vec<K>,
+    pub dependents: BTreeMap<K, Vec<K>>,
+}
+
 /// The outdated units among `units`, except those in `protected`.
+#[cfg(test)]
 pub fn outdated<K: Ord + Clone>(
     units: &BTreeMap<K, UnitFacts>,
     current: &Current,
     protected: &BTreeSet<K>,
 ) -> BTreeSet<K> {
+    outdated_ordered(units, current, protected).order.into_iter().collect()
+}
+
+/// The outdated units among `units`, except those in `protected`, ordered dependents-first
+/// so a crash or partial failure mid-removal never deletes a root witness ahead of the units
+/// built on it.
+pub fn outdated_ordered<K: Ord + Clone>(
+    units: &BTreeMap<K, UnitFacts>,
+    current: &Current,
+    protected: &BTreeSet<K>,
+) -> OutdatedPlan<K> {
     // Who was built on whom, by fingerprint: a dependency's fingerprint names its unit.
     let mut by_fingerprint: BTreeMap<u64, Vec<&K>> = BTreeMap::new();
     for (key, facts) in units {
@@ -96,7 +116,46 @@ pub fn outdated<K: Ord + Clone>(
             }
         }
     }
-    found.into_iter().filter(|key| !protected.contains(*key)).cloned().collect()
+    let removable: BTreeSet<&K> = found.into_iter().filter(|key| !protected.contains(*key)).collect();
+
+    // Reverse topological order over `removable`: emit units with no unemitted outdated
+    // dependents first (leaves -> roots).
+    let mut dep_of: BTreeMap<&K, BTreeSet<&K>> = BTreeMap::new();
+    let mut rev_deps: BTreeMap<&K, BTreeSet<&K>> = BTreeMap::new();
+    for &key in &removable {
+        for &dependent in dependents.get(key).into_iter().flatten() {
+            if dependent != key && removable.contains(dependent) {
+                rev_deps.entry(key).or_default().insert(dependent);
+                dep_of.entry(dependent).or_default().insert(key);
+            }
+        }
+    }
+    let mut remaining_dependents: BTreeMap<&K, usize> =
+        removable.iter().map(|&k| (k, rev_deps.get(k).map_or(0, BTreeSet::len))).collect();
+    let mut ready: BTreeSet<&K> =
+        remaining_dependents.iter().filter_map(|(&k, &count)| (count == 0).then_some(k)).collect();
+    let mut order = Vec::with_capacity(removable.len());
+    let mut emitted: BTreeSet<&K> = BTreeSet::new();
+    while let Some(key) = ready.pop_first() {
+        emitted.insert(key);
+        order.push(key.clone());
+        for &dep in dep_of.get(key).into_iter().flatten() {
+            if let Some(count) = remaining_dependents.get_mut(dep) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.insert(dep);
+                }
+            }
+        }
+    }
+    // Any remaining nodes are part of a synthetic cycle in corrupted fingerprints.
+    for key in removable {
+        if !emitted.contains(key) {
+            order.push(key.clone());
+        }
+    }
+    let dependents = rev_deps.into_iter().map(|(k, deps)| (k.clone(), deps.into_iter().cloned().collect())).collect();
+    OutdatedPlan { order, dependents }
 }
 
 /// An incremental cache on disk.

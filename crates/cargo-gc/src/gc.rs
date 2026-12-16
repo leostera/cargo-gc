@@ -115,7 +115,8 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     let looked_at = SystemTime::now();
     let disk = scan_disk(profile)?;
     let scope = recompiled_since(&disk, run.and(state.observed_at));
-    let Plan { mut removals, checked } = state.observe_and_plan(profile, &disk, run, settings.retention);
+    let Plan { mut removals, checked, outdated_dependents } =
+        state.observe_and_plan(profile, &disk, run, settings.retention);
     let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
     let generation = state.store.generation();
     let report = |removals, superseded, kept, busy, warnings| Report {
@@ -147,7 +148,7 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
         return Ok(report(removals, superseded, disk.len(), busy, warnings));
     };
     let planned: Vec<ArtifactId> = removals.iter().map(|removal| removal.artifact.clone()).collect();
-    let removed = move_to_trash(&planned, &disk, &trash, &mut warnings);
+    let removed = move_to_trash(&planned, &disk, &outdated_dependents, &trash, &mut warnings);
     let (superseded, all_superseded_removed) = remove_superseded(superseded, &mut warnings);
     remove_empty_package_dirs(profile, &removed);
     drop(cargo_locks);
@@ -230,6 +231,7 @@ struct Due {
 struct Plan {
     removals: Vec<Removal>,
     checked: Option<u64>,
+    outdated_dependents: BTreeMap<ArtifactId, Vec<ArtifactId>>,
 }
 
 /// How many of a run's most recently compiled units say which toolchain built them: a build
@@ -274,6 +276,7 @@ impl State {
         // packages are known, and what is current: while those are as they were when none were
         // left, there are none.
         let inputs = digest(disk.keys(), &self.packages, &current);
+        let mut outdated_dependents = BTreeMap::new();
         let mut checked = if self.outdated_checked == Some(inputs) {
             // Removing aged units can leave a crate more caches than units.
             planned.is_empty().then_some(inputs)
@@ -286,9 +289,10 @@ impl State {
                 })
                 .collect();
             let fingerprints = fingerprint::read_all(profile, &units);
-            let (outdated, any_spared) =
+            let (outdated, any_spared, dependents) =
                 plan_outdated(self, &current, disk, &fingerprints, &observation.used, &planned);
             planned.extend(outdated);
+            outdated_dependents = dependents;
             let removed: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
             (!any_spared)
                 .then(|| digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &self.packages, &current))
@@ -321,7 +325,7 @@ impl State {
                 artifact,
             })
             .collect();
-        Plan { removals, checked }
+        Plan { removals, checked, outdated_dependents }
     }
 
     /// Records what the run showed: its units' package versions, the lock files it built from,
@@ -407,7 +411,7 @@ fn plan_outdated(
     fingerprints: &BTreeMap<UnitId, Fingerprint>,
     used: &BTreeSet<ArtifactId>,
     planned: &[Due],
-) -> (Vec<Due>, bool) {
+) -> (Vec<Due>, bool, BTreeMap<ArtifactId, Vec<ArtifactId>>) {
     let planned: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
     let facts: BTreeMap<ArtifactId, UnitFacts> = fingerprints
         .iter()
@@ -422,17 +426,25 @@ fn plan_outdated(
         })
         .collect();
     let empty = BTreeSet::new();
-    let all_outdated: BTreeSet<ArtifactId> =
-        outdated::outdated(&facts, current, &empty).into_iter().filter(|unit| !planned.contains(unit)).collect();
-    let spared_outdated = all_outdated.iter().any(|unit| used.contains(unit));
-    let outdated: BTreeSet<ArtifactId> = all_outdated.into_iter().filter(|unit| !used.contains(unit)).collect();
+    let all_outdated = outdated::outdated_ordered(&facts, current, &empty).order;
+    let spared_outdated = all_outdated.iter().any(|unit| !planned.contains(unit) && used.contains(unit));
+    let ordered = outdated::outdated_ordered(&facts, current, used);
+    let outdated_order: Vec<ArtifactId> = ordered.order.into_iter().filter(|unit| !planned.contains(unit)).collect();
+    let outdated_set: BTreeSet<&ArtifactId> = outdated_order.iter().collect();
+    let outdated_dependents: BTreeMap<ArtifactId, Vec<ArtifactId>> = ordered
+        .dependents
+        .into_iter()
+        .filter(|(unit, _)| outdated_set.contains(unit))
+        .map(|(unit, deps)| (unit, deps.into_iter().filter(|dep| outdated_set.contains(dep)).collect::<Vec<_>>()))
+        .filter(|(_, deps)| !deps.is_empty())
+        .collect();
 
     let mut units_left: BTreeMap<String, usize> = BTreeMap::new();
     for (unit, fingerprint) in fingerprints {
         let artifact = ArtifactId::Unit(unit.clone());
         if let Some(krate) = &fingerprint.krate
             && !planned.contains(&artifact)
-            && !outdated.contains(&artifact)
+            && !outdated_set.contains(&artifact)
         {
             *units_left.entry(krate.clone()).or_default() += 1;
         }
@@ -452,9 +464,9 @@ fn plan_outdated(
     let spared_extra = all_extra.iter().any(|cache| used.contains(cache));
     let extra = all_extra.into_iter().filter(|cache| !used.contains(cache));
 
-    let outdated = outdated.into_iter().map(|artifact| Due { artifact, why: Why::Outdated });
+    let outdated = outdated_order.into_iter().map(|artifact| Due { artifact, why: Why::Outdated });
     let due = outdated.chain(extra.map(|artifact| Due { artifact, why: Why::ExtraCache })).collect();
-    (due, spared_outdated || spared_extra)
+    (due, spared_outdated || spared_extra, outdated_dependents)
 }
 
 /// What is on disk, and what was used: what the run consulted, and whatever was written
@@ -581,11 +593,15 @@ fn remove_superseded(planned: Vec<Superseded>, warnings: &mut Vec<String>) -> (V
 fn move_to_trash(
     plan: &[ArtifactId],
     disk: &BTreeMap<ArtifactId, DiskArtifact>,
+    blocked_by: &BTreeMap<ArtifactId, Vec<ArtifactId>>,
     trash: &Trash,
     warnings: &mut Vec<String>,
 ) -> BTreeSet<ArtifactId> {
     let mut removed = BTreeSet::new();
     for artifact in plan {
+        if blocked_by.get(artifact).is_some_and(|deps| deps.iter().any(|dep| !removed.contains(dep))) {
+            continue;
+        }
         let mut paths = disk[artifact].paths.iter();
         let Some(first) = paths.next() else { continue };
         if let Err(err) = trash.take(first) {
@@ -1318,7 +1334,6 @@ mod tests {
             "z_app was permanently orphaned after its outdated dependency was deleted first"
         );
     }
-
 
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
