@@ -254,29 +254,27 @@ impl State {
             self.learn(profile, disk, run);
         }
         let current = self.current();
-        if retention.max_bytes.is_some() {
-            measure(disk.values(), &mut self.sizes);
-        }
-        let sizes = &self.sizes;
-        let aged = self.store.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
         let generation = self.store.generation();
-        let mut planned: Vec<Due> = aged
+        let last_used_of = |store: &crate::store::Store<ArtifactId>, artifact: &ArtifactId| {
+            if store.ever_used(artifact) {
+                let stamp = store.stamp(artifact).unwrap_or(generation);
+                LastUsed::GenerationsAgo(generation.get() - stamp.get())
+            } else {
+                LastUsed::Never
+            }
+        };
+        let uncapped = Retention { max_bytes: None, ..retention };
+        let mut planned: Vec<Due> = self
+            .store
+            .plan(uncapped, |_| 0)
             .into_iter()
-            .map(|artifact| {
-                let last_used = if self.store.ever_used(&artifact) {
-                    let stamp = self.store.stamp(&artifact).unwrap_or(generation);
-                    LastUsed::GenerationsAgo(generation.get() - stamp.get())
-                } else {
-                    LastUsed::Never
-                };
-                Due { artifact, why: Why::Aged(last_used) }
-            })
+            .map(|artifact| Due { why: Why::Aged(last_used_of(&self.store, &artifact)), artifact })
             .collect();
         // Outdated units and extra caches follow from which units and caches there are, what
         // packages are known, and what is current: while those are as they were when none were
         // left, there are none.
         let inputs = digest(disk.keys(), &self.packages, &current);
-        let checked = if self.outdated_checked == Some(inputs) {
+        let mut checked = if self.outdated_checked == Some(inputs) {
             // Removing aged units can leave a crate more caches than units.
             planned.is_empty().then_some(inputs)
         } else {
@@ -295,6 +293,24 @@ impl State {
             (!any_spared)
                 .then(|| digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &self.packages, &current))
         };
+        if retention.max_bytes.is_some() {
+            let already: BTreeSet<ArtifactId> = planned.iter().map(|due| due.artifact.clone()).collect();
+            measure(disk.values().filter(|artifact| !already.contains(&artifact.id)), &mut self.sizes);
+            let sizes = &self.sizes;
+            let mut remaining = self.store.clone();
+            remaining.forget(&already);
+            let over_cap =
+                remaining.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
+            if !over_cap.is_empty() {
+                // Dropping generations for `--max-size` can leave a crate more caches than units.
+                checked = None;
+                planned.extend(
+                    over_cap
+                        .into_iter()
+                        .map(|artifact| Due { why: Why::Aged(last_used_of(&self.store, &artifact)), artifact }),
+                );
+            }
+        }
         measure(planned.iter().map(|due| &disk[&due.artifact]), &mut self.sizes);
         let sizes = &self.sizes;
         let removals = planned
@@ -1141,8 +1157,6 @@ mod tests {
             "valid Gen 1 util fits under --max-size once outdated dep is removed"
         );
     }
-
-
 
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
