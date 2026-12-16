@@ -560,6 +560,24 @@ mod tests {
     }
 
     #[test]
+    fn non_cargo_tracing_uptime_logs_pass_through_unchanged() {
+        let user_plain = "   0.145231000s  INFO my_app::server: listening on 127.0.0.1:8080\n";
+        let user_colored = "\x1b[2m   1.234567890s\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mmy_app::db\x1b[0m\x1b[2m:\x1b[0m connection refused\n";
+        let user_no_newline = "   2.000000000s ERROR my_app: fatal";
+        let input = format!("{PLAIN}{user_plain}{ERR}{user_colored}{INFO}{user_no_newline}");
+        let expected = format!("{user_plain}{user_colored}{user_no_newline}");
+
+        let (whole_out, whole_units) = filter_all(Echo::Strip, &input);
+        assert_eq!(String::from_utf8(whole_out).unwrap(), expected);
+        assert_eq!(whole_units.len(), 1);
+
+        let one_byte_chunks: Vec<&[u8]> = input.as_bytes().chunks(1).collect();
+        let (chunked_out, chunked_units) = filter_chunks(Echo::Strip, &one_byte_chunks);
+        assert_eq!(String::from_utf8(chunked_out).unwrap(), expected);
+        assert_eq!(chunked_units, whole_units);
+    }
+
+    #[test]
     fn lines_that_only_start_like_a_log_line_pass_through() {
         for line in ["   0.5s left\n", "  1.0s\n", "1.0s DEBUGGER here\n", "1.0s DEBUG", "12 | x\n", "0.\n"] {
             let (out, fingerprints) = filter_all(Echo::Strip, line);
