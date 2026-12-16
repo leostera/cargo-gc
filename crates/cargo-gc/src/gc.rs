@@ -875,6 +875,83 @@ mod tests {
         assert!(victim.join("precious/file.txt").is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn superseded_objects_are_not_missed_after_a_busy_or_concurrent_build() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let set_mtime = |path: &Path, time: SystemTime| {
+            let dur = time.duration_since(UNIX_EPOCH).unwrap();
+            let ts =
+                libc::timespec { tv_sec: dur.as_secs() as libc::time_t, tv_nsec: dur.subsec_nanos() as libc::c_long };
+            let times = [ts, ts];
+            let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid nul-terminated path and two-element timespec array.
+            let rc =
+                unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+            assert_eq!(rc, 0);
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let hash = "0123456789abcdef";
+        let unit_dir = profile.join("build/app").join(hash);
+        let fp_dir = unit_dir.join("fingerprint");
+        let out_dir = unit_dir.join("out");
+        fs::create_dir_all(&fp_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(fp_dir.join("bin-app"), "0100000000000000").unwrap();
+        fs::write(fp_dir.join("bin-app.json"), r#"{"rustc":7,"deps":[]}"#).unwrap();
+
+        let t0 = SystemTime::now() - Duration::from_secs(60);
+        let ts = fp_dir.join("invoked.timestamp");
+        fs::write(&ts, b"").unwrap();
+        set_mtime(&ts, t0);
+        let old_obj = out_dir.join("app.cgu0.0001aaa.rcgu.o");
+        fs::write(&old_obj, b"old").unwrap();
+        set_mtime(&old_obj, t0 + Duration::from_secs(1));
+
+        let unit = UnitId {
+            layout: layout::Layout::Split,
+            package: "app".into(),
+            hash: layout::UnitHash::parse(hash).unwrap(),
+        };
+        let evidence = |started_at| RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(unit.clone())]),
+            packages: BTreeMap::new(),
+            lockfiles: BTreeSet::new(),
+            started_at,
+        };
+        let settings = Settings { retention: Retention::default(), dry_run: false };
+
+        // Baseline run establishes `observed_at`.
+        collect_profile(&profile, Some(&evidence(t0)), settings).unwrap();
+
+        // A later compile updates `invoked.timestamp` and writes new objects, leaving `old_obj` superseded.
+        let t1 = SystemTime::now();
+        set_mtime(&ts, t1);
+        let new_obj = out_dir.join("app.cgu0.0002bbb.rcgu.o");
+        fs::write(&new_obj, b"new").unwrap();
+        set_mtime(&new_obj, t1 + Duration::from_secs(1));
+
+        // While Cargo holds its lock, cargo-gc skips collection and must not advance `observed_at` past `t1`.
+        let cargo_lock = fs::File::options().read(true).write(true).open(profile.join(".cargo-lock")).unwrap();
+        cargo_lock.lock().unwrap();
+        let busy = collect_profile(&profile, Some(&evidence(t1)), settings).unwrap();
+        assert!(busy.busy);
+        assert!(old_obj.is_file());
+        drop(cargo_lock);
+
+        // Once Cargo releases the lock, the next wrapped run must still collect the superseded object.
+        let after = collect_profile(&profile, Some(&evidence(SystemTime::now())), settings).unwrap();
+        assert!(!after.busy);
+        assert!(!old_obj.exists(), "superseded object was missed after a busy run");
+        assert!(new_obj.is_file());
+    }
+
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
         let dir = tempfile::tempdir().unwrap();
