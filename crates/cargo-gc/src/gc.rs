@@ -1070,6 +1070,79 @@ mod tests {
         assert!(profile.join("build/dep").join(u1.hash.as_str()).is_dir());
     }
 
+    #[test]
+    fn max_size_counts_only_artifacts_left_after_removing_outdated_units() {
+        use std::num::NonZeroU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let lockfile = dir.path().join("Cargo.lock");
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let write_lock = |dep_ver: &str| {
+            fs::write(
+                &lockfile,
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"dep\"\nversion = \"{dep_ver}\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_lock("0.1.0");
+
+        let write_unit = |pkg: &str, hash: &str, fp_hash: &str, payload_bytes: usize| {
+            let fp_dir = profile.join("build").join(pkg).join(hash).join("fingerprint");
+            let out_dir = profile.join("build").join(pkg).join(hash).join("out");
+            fs::create_dir_all(&fp_dir).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::write(fp_dir.join(format!("lib-{pkg}")), fp_hash).unwrap();
+            fs::write(fp_dir.join(format!("lib-{pkg}.json")), r#"{"rustc":7,"deps":[]}"#).unwrap();
+            fs::write(fp_dir.join("invoked.timestamp"), b"").unwrap();
+            fs::write(out_dir.join(format!("lib{pkg}.rlib")), vec![5u8; payload_bytes]).unwrap();
+            UnitId { layout: layout::Layout::Split, package: pkg.into(), hash: layout::UnitHash::parse(hash).unwrap() }
+        };
+
+        let uncapped = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: None, drop_unused: false },
+            dry_run: false,
+        };
+        let run = |unit: &UnitId, name: &str, version: &str| RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(unit.clone())]),
+            packages: BTreeMap::from([(unit.clone(), PackageVersion { name: name.into(), version: version.into() })]),
+            lockfiles: BTreeSet::from([lockfile.clone()]),
+            started_at: SystemTime::now(),
+        };
+
+        // Gen 1: valid `util` (32 KiB).
+        let util = write_unit("util", "1111111111111111", "0100000000000000", 32 * 1024);
+        collect_profile(&profile, Some(&run(&util, "util", "0.1.0")), uncapped).unwrap();
+
+        // Gen 2: large `dep` v0.1.0 (128 KiB), about to become outdated.
+        let dep_old = write_unit("dep", "2222222222222222", "0200000000000000", 128 * 1024);
+        collect_profile(&profile, Some(&run(&dep_old, "dep", "0.1.0")), uncapped).unwrap();
+
+        // Bump `dep` to v0.2.0 and build Gen 3 (`dep` v0.2.0, 32 KiB) under a cap big enough
+        // to hold both `util` and `dep` v0.2.0 once outdated `dep` v0.1.0 is removed.
+        write_lock("0.2.0");
+        let dep_new = write_unit("dep", "3333333333333333", "0300000000000000", 32 * 1024);
+        let cap = disk_usage(&profile.join("build/util/1111111111111111"))
+            + disk_usage(&profile.join("build/dep/3333333333333333"))
+            + 8 * 1024;
+        let capped = Settings {
+            retention: Retention { keep: NonZeroU64::new(8).unwrap(), max_bytes: Some(cap), drop_unused: false },
+            dry_run: false,
+        };
+        collect_profile(&profile, Some(&run(&dep_new, "dep", "0.2.0")), capped).unwrap();
+
+        assert!(!profile.join("build/dep/2222222222222222").exists(), "outdated dep v0.1.0 should be removed");
+        assert!(profile.join("build/dep/3333333333333333").is_dir(), "current dep v0.2.0 should stay");
+        assert!(
+            profile.join("build/util/1111111111111111").is_dir(),
+            "valid Gen 1 util fits under --max-size once outdated dep is removed"
+        );
+    }
+
+
 
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
