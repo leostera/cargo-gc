@@ -731,6 +731,23 @@ mod tests {
     }
 
     #[test]
+    fn collect_profile_empties_trash_left_by_an_interrupted_run_even_when_nothing_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let leftover = profile.join(".cargo-gc/trash/99999-0/stale-unit");
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("artifact.rlib"), vec![7u8; 4096]).unwrap();
+
+        let settings = Settings { retention: Retention::default(), dry_run: false };
+        let report = collect_profile(&profile, None, settings).unwrap();
+        assert!(report.removals.is_empty());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(!profile.join(".cargo-gc/trash").exists(), "leftover trash was not emptied");
+    }
+
+    #[test]
     fn emptying_the_trash_takes_what_an_interrupted_run_left_too() {
         let dir = tempfile::tempdir().unwrap();
         let trash = Trash::new(dir.path().join("trash"));
