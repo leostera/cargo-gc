@@ -112,12 +112,13 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     // Hold Cargo's locks from before looking at the disk until removed artifacts are moved
     // away, so no build can start using one in between.
     let cargo_locks = state::try_lock_cargo(profile)?;
+    let locked = cargo_locks.is_some();
     let looked_at = SystemTime::now();
     let disk = scan_disk(profile)?;
     let scope = recompiled_since(&disk, run.and(state.observed_at));
-    let Plan { mut removals, checked, outdated_dependents } =
-        state.observe_and_plan(profile, &disk, run, settings.retention);
-    let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
+    let prior_sizes = (!locked).then(|| state.sizes.clone());
+    let Plan { mut removals, superseded, checked, outdated_dependents } =
+        state.observe_and_plan(profile, &disk, run, settings.retention, objects_scope(&scope))?;
     let generation = state.store.generation();
     let report = |removals, superseded, kept, busy, warnings| Report {
         profile: profile.into(),
@@ -131,7 +132,6 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     };
 
     let trash = Trash::new(gc_dir.trash());
-    let locked = cargo_locks.is_some();
     let due = !removals.is_empty() || !superseded.is_empty();
     let busy = !locked && due;
     let Some(cargo_locks) = cargo_locks.filter(|_| due) else {
@@ -140,6 +140,10 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
             state.outdated_checked = checked;
         } else {
             state.outdated_checked = None;
+            if let Some(mut prior) = prior_sizes {
+                prior.retain(|artifact, _| disk.contains_key(artifact));
+                state.sizes = prior;
+            }
         }
         state.save(&gc_dir.state_file())?;
         if let Err(err) = trash.empty() {
@@ -160,6 +164,9 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     removals.retain(|removal| removed.contains(&removal.artifact));
     state.store.forget(&removed);
     state.sizes.retain(|artifact, _| !removed.contains(artifact));
+    for set in &superseded {
+        state.sizes.remove(&ArtifactId::Unit(set.unit.clone()));
+    }
     state.save(&gc_dir.state_file())?;
     if let Err(err) = trash.empty() {
         warnings.push(format!("could not empty {}: {err}", trash.dir.display()));
@@ -175,8 +182,8 @@ fn dry_run(profile: &Path, gc_dir: &GcDir, run: Option<&RunEvidence>, retention:
     let mut state = load_state(gc_dir, &mut warnings);
     let disk = scan_disk(profile)?;
     let scope = recompiled_since(&disk, run.and(state.observed_at));
-    let removals = state.observe_and_plan(profile, &disk, run, retention).removals;
-    let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
+    let Plan { removals, superseded, .. } =
+        state.observe_and_plan(profile, &disk, run, retention, objects_scope(&scope))?;
     Ok(Report {
         profile: profile.into(),
         generation: state.store.generation(),
@@ -230,6 +237,7 @@ struct Due {
 /// What to remove, and the digest to record as checked for outdated units once all of it is.
 struct Plan {
     removals: Vec<Removal>,
+    superseded: Vec<Superseded>,
     checked: Option<u64>,
     outdated_dependents: BTreeMap<ArtifactId, Vec<ArtifactId>>,
 }
@@ -247,7 +255,8 @@ impl State {
         disk: &BTreeMap<ArtifactId, DiskArtifact>,
         run: Option<&RunEvidence>,
         retention: Retention,
-    ) -> Plan {
+        scope: objects::Scope<'_>,
+    ) -> io::Result<Plan> {
         let observation = observe(disk, run, self.observed_at);
         self.store.observe(&observation, ArtifactId::starts_generation);
         self.sizes.retain(|artifact, _| disk.contains_key(artifact));
@@ -297,17 +306,30 @@ impl State {
             (!any_spared)
                 .then(|| digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &self.packages, &current))
         };
+        let mut superseded = plan_superseded(profile, &planned, scope)?;
         if retention.max_bytes.is_some() {
             let already: BTreeSet<ArtifactId> = planned.iter().map(|due| due.artifact.clone()).collect();
             measure(disk.values().filter(|artifact| !already.contains(&artifact.id)), &mut self.sizes);
+            let superseded_bytes: BTreeMap<ArtifactId, u64> =
+                superseded.iter().map(|set| (ArtifactId::Unit(set.unit.clone()), set.bytes)).collect();
             let sizes = &self.sizes;
             let mut remaining = self.store.clone();
             remaining.forget(&already);
-            let over_cap =
-                remaining.plan(retention, |artifact| sizes.get(artifact).map_or(0, |measured| measured.bytes));
+            let over_cap = remaining.plan(retention, |artifact| {
+                let bytes = sizes.get(artifact).map_or(0, |measured| measured.bytes);
+                bytes.saturating_sub(superseded_bytes.get(artifact).copied().unwrap_or(0))
+            });
             if !over_cap.is_empty() {
                 // Dropping generations for `--max-size` can leave a crate more caches than units.
                 checked = None;
+                let over_cap_units: BTreeSet<&UnitId> = over_cap
+                    .iter()
+                    .filter_map(|artifact| match artifact {
+                        ArtifactId::Unit(unit) => Some(unit),
+                        ArtifactId::Incremental(_) => None,
+                    })
+                    .collect();
+                superseded.retain(|set| !over_cap_units.contains(&set.unit));
                 planned.extend(
                     over_cap
                         .into_iter()
@@ -325,7 +347,7 @@ impl State {
                 artifact,
             })
             .collect();
-        Plan { removals, checked, outdated_dependents }
+        Ok(Plan { removals, superseded, checked, outdated_dependents })
     }
 
     /// Records what the run showed: its units' package versions, the lock files it built from,
@@ -536,10 +558,10 @@ fn allocated(metadata: &fs::Metadata) -> u64 {
 }
 
 /// The superseded object files in units that stay: those of removed units go with them.
-fn plan_superseded(profile: &Path, removals: &[Removal], scope: objects::Scope) -> io::Result<Vec<Superseded>> {
-    let removed: BTreeSet<&UnitId> = removals
+fn plan_superseded(profile: &Path, planned: &[Due], scope: objects::Scope) -> io::Result<Vec<Superseded>> {
+    let removed: BTreeSet<&UnitId> = planned
         .iter()
-        .filter_map(|removal| match &removal.artifact {
+        .filter_map(|due| match &due.artifact {
             ArtifactId::Unit(unit) => Some(unit),
             ArtifactId::Incremental(_) => None,
         })
