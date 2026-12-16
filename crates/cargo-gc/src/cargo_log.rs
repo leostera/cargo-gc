@@ -142,6 +142,8 @@ impl LogFilter {
                 self.line.push(byte);
                 if byte == b'\n' {
                     self.end_held_line(held, out);
+                } else if byte == b'\r' && held == Held::Log && !is_fingerprint_log(&self.line) {
+                    self.pass_line(byte, out);
                 }
             }
         }
@@ -187,9 +189,10 @@ impl LogFilter {
         self.state = LineState::Deciding;
     }
 
-    /// Ends an error. A blank line swallowed in case a backtrace followed was Cargo's.
+    /// Ends an error. A blank line swallowed in case `Caused by:` or a backtrace followed
+    /// belonged to stderr, not the error chain.
     fn end_chain(&mut self, out: &mut Vec<u8>) {
-        if self.chain == ErrorChain::BacktraceHeader {
+        if matches!(self.chain, ErrorChain::CausedBy | ErrorChain::BacktraceHeader) {
             self.emit(b"\n", out);
         }
         self.chain = ErrorChain::Outside;
