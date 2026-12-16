@@ -290,11 +290,10 @@ impl State {
         // Outdated units and extra caches follow from which units and caches there are, what
         // packages are known, and what is current: while those are as they were when none were
         // left, there are none.
-        let inputs = digest(disk.keys(), &self.packages, &current);
+        let inputs = digest(disk.values(), &self.packages, &current);
         let mut outdated_dependents = BTreeMap::new();
-        let mut checked = if self.outdated_checked == Some(inputs) {
-            // Removing aged units can leave a crate more caches than units.
-            planned.is_empty().then_some(inputs)
+        let mut checked = if planned.is_empty() && self.outdated_checked == Some(inputs) {
+            Some(inputs)
         } else {
             let units: Vec<UnitId> = disk
                 .keys()
@@ -309,8 +308,9 @@ impl State {
             planned.extend(outdated);
             outdated_dependents = dependents;
             let removed: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
-            (!any_spared)
-                .then(|| digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &self.packages, &current))
+            (!any_spared).then(|| {
+                digest(disk.values().filter(|artifact| !removed.contains(&artifact.id)), &self.packages, &current)
+            })
         };
         let mut superseded = plan_superseded(profile, &planned, scope)?;
         if retention.max_bytes.is_some() {
@@ -414,14 +414,15 @@ impl State {
 }
 
 fn digest<'a>(
-    artifacts: impl Iterator<Item = &'a ArtifactId>,
+    artifacts: impl Iterator<Item = &'a DiskArtifact>,
     packages: &BTreeMap<UnitId, PackageVersion>,
     current: &Current,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     for artifact in artifacts {
-        artifact.hash(&mut hasher);
-        if let ArtifactId::Unit(unit) = artifact {
+        artifact.id.hash(&mut hasher);
+        artifact.modified.and_then(state::unix_nanos).hash(&mut hasher);
+        if let ArtifactId::Unit(unit) = &artifact.id {
             packages.get(unit).hash(&mut hasher);
         }
     }
