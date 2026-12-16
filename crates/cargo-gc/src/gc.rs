@@ -130,15 +130,17 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
         warnings,
     };
 
+    let trash = Trash::new(gc_dir.trash());
     let due = !removals.is_empty() || !superseded.is_empty();
     let busy = cargo_locks.is_none() && due;
     let Some(cargo_locks) = cargo_locks.filter(|_| due) else {
         state.outdated_checked = if busy { None } else { checked };
         state.save(&gc_dir.state_file())?;
+        if let Err(err) = trash.empty() {
+            warnings.push(format!("could not empty {}: {err}", trash.dir.display()));
+        }
         return Ok(report(removals, superseded, disk.len(), busy, warnings));
     };
-
-    let trash = Trash::new(gc_dir.trash());
     let planned: Vec<ArtifactId> = removals.iter().map(|removal| removal.artifact.clone()).collect();
     let removed = move_to_trash(&planned, &disk, &trash, &mut warnings);
     let superseded = remove_superseded(superseded, &mut warnings);
