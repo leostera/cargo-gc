@@ -117,7 +117,6 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     let scope = recompiled_since(&disk, run.and(state.observed_at));
     let Plan { mut removals, checked } = state.observe_and_plan(profile, &disk, run, settings.retention);
     let superseded = plan_superseded(profile, &removals, objects_scope(&scope))?;
-    state.observed_at = Some(looked_at);
     let generation = state.store.generation();
     let report = |removals, superseded, kept, busy, warnings| Report {
         profile: profile.into(),
@@ -131,10 +130,16 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     };
 
     let trash = Trash::new(gc_dir.trash());
+    let locked = cargo_locks.is_some();
     let due = !removals.is_empty() || !superseded.is_empty();
-    let busy = cargo_locks.is_none() && due;
+    let busy = !locked && due;
     let Some(cargo_locks) = cargo_locks.filter(|_| due) else {
-        state.outdated_checked = if busy { None } else { checked };
+        if locked {
+            state.observed_at = Some(looked_at);
+            state.outdated_checked = checked;
+        } else {
+            state.outdated_checked = None;
+        }
         state.save(&gc_dir.state_file())?;
         if let Err(err) = trash.empty() {
             warnings.push(format!("could not empty {}: {err}", trash.dir.display()));
@@ -143,8 +148,11 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     };
     let planned: Vec<ArtifactId> = removals.iter().map(|removal| removal.artifact.clone()).collect();
     let removed = move_to_trash(&planned, &disk, &trash, &mut warnings);
-    let superseded = remove_superseded(superseded, &mut warnings);
+    let (superseded, all_superseded_removed) = remove_superseded(superseded, &mut warnings);
     drop(cargo_locks);
+    if all_superseded_removed {
+        state.observed_at = Some(looked_at);
+    }
     let all_removed = removals.iter().all(|removal| removed.contains(&removal.artifact));
     state.outdated_checked = if all_removed { checked } else { None };
     removals.retain(|removal| removed.contains(&removal.artifact));
@@ -507,8 +515,9 @@ fn plan_superseded(profile: &Path, removals: &[Removal], scope: objects::Scope) 
 
 /// Deletes superseded object files. Cargo never reads them, so each file can go on its own;
 /// a unit where any could not counts as freeing nothing, so the report never overstates.
-fn remove_superseded(planned: Vec<Superseded>, warnings: &mut Vec<String>) -> Vec<Superseded> {
-    planned
+fn remove_superseded(planned: Vec<Superseded>, warnings: &mut Vec<String>) -> (Vec<Superseded>, bool) {
+    let mut all_removed = true;
+    let removed = planned
         .into_iter()
         .filter_map(|mut set| {
             let mut failed = 0;
@@ -524,11 +533,13 @@ fn remove_superseded(planned: Vec<Superseded>, warnings: &mut Vec<String>) -> Ve
                 }
             });
             if failed > 0 {
+                all_removed = false;
                 set.bytes = 0;
             }
             (!set.files.is_empty()).then_some(set)
         })
-        .collect()
+        .collect();
+    (removed, all_removed)
 }
 
 /// Moves each planned artifact into the trash, its fingerprint first. Returns the artifacts
