@@ -272,9 +272,10 @@ impl State {
                 Due { artifact, why: Why::Aged(last_used) }
             })
             .collect();
-        // Outdated units and extra caches follow from which units and caches there are and what
-        // is current: while those are as they were when none were left, there are none.
-        let inputs = digest(disk.keys(), &current);
+        // Outdated units and extra caches follow from which units and caches there are, what
+        // packages are known, and what is current: while those are as they were when none were
+        // left, there are none.
+        let inputs = digest(disk.keys(), &self.packages, &current);
         let checked = if self.outdated_checked == Some(inputs) {
             // Removing aged units can leave a crate more caches than units.
             planned.is_empty().then_some(inputs)
@@ -287,9 +288,12 @@ impl State {
                 })
                 .collect();
             let fingerprints = fingerprint::read_all(profile, &units);
-            planned.extend(plan_outdated(self, &current, disk, &fingerprints, &observation.used, &planned));
+            let (outdated, any_spared) =
+                plan_outdated(self, &current, disk, &fingerprints, &observation.used, &planned);
+            planned.extend(outdated);
             let removed: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
-            Some(digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &current))
+            (!any_spared)
+                .then(|| digest(disk.keys().filter(|artifact| !removed.contains(artifact)), &self.packages, &current))
         };
         measure(planned.iter().map(|due| &disk[&due.artifact]), &mut self.sizes);
         let sizes = &self.sizes;
@@ -361,17 +365,25 @@ impl State {
     }
 }
 
-fn digest<'a>(artifacts: impl Iterator<Item = &'a ArtifactId>, current: &Current) -> u64 {
+fn digest<'a>(
+    artifacts: impl Iterator<Item = &'a ArtifactId>,
+    packages: &BTreeMap<UnitId, PackageVersion>,
+    current: &Current,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     for artifact in artifacts {
         artifact.hash(&mut hasher);
+        if let ArtifactId::Unit(unit) = artifact {
+            packages.get(unit).hash(&mut hasher);
+        }
     }
     current.hash(&mut hasher);
     hasher.finish()
 }
 
 /// The outdated units, and the incremental caches beyond what the units left can use, of
-/// what `planned` does not already remove. Nothing `used` is planned.
+/// what `planned` does not already remove, and whether any were spared only because `used`
+/// protected them.
 fn plan_outdated(
     state: &State,
     current: &Current,
@@ -379,7 +391,7 @@ fn plan_outdated(
     fingerprints: &BTreeMap<UnitId, Fingerprint>,
     used: &BTreeSet<ArtifactId>,
     planned: &[Due],
-) -> Vec<Due> {
+) -> (Vec<Due>, bool) {
     let planned: BTreeSet<&ArtifactId> = planned.iter().map(|due| &due.artifact).collect();
     let facts: BTreeMap<ArtifactId, UnitFacts> = fingerprints
         .iter()
@@ -393,8 +405,11 @@ fn plan_outdated(
             (ArtifactId::Unit(unit.clone()), facts)
         })
         .collect();
-    let outdated: BTreeSet<ArtifactId> =
-        outdated::outdated(&facts, current, used).into_iter().filter(|unit| !planned.contains(unit)).collect();
+    let empty = BTreeSet::new();
+    let all_outdated: BTreeSet<ArtifactId> =
+        outdated::outdated(&facts, current, &empty).into_iter().filter(|unit| !planned.contains(unit)).collect();
+    let spared_outdated = all_outdated.iter().any(|unit| used.contains(unit));
+    let outdated: BTreeSet<ArtifactId> = all_outdated.into_iter().filter(|unit| !used.contains(unit)).collect();
 
     let mut units_left: BTreeMap<String, usize> = BTreeMap::new();
     for (unit, fingerprint) in fingerprints {
@@ -417,10 +432,13 @@ fn plan_outdated(
             ArtifactId::Unit(_) => None,
         })
         .collect();
-    let extra = outdated::extra_caches(&caches, &units_left, used);
+    let all_extra = outdated::extra_caches(&caches, &units_left, &empty);
+    let spared_extra = all_extra.iter().any(|cache| used.contains(cache));
+    let extra = all_extra.into_iter().filter(|cache| !used.contains(cache));
 
     let outdated = outdated.into_iter().map(|artifact| Due { artifact, why: Why::Outdated });
-    outdated.chain(extra.into_iter().map(|artifact| Due { artifact, why: Why::ExtraCache })).collect()
+    let due = outdated.chain(extra.map(|artifact| Due { artifact, why: Why::ExtraCache })).collect();
+    (due, spared_outdated || spared_extra)
 }
 
 /// What is on disk, and what was used: what the run consulted, and whatever was written
