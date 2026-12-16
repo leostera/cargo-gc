@@ -282,6 +282,25 @@ fn open_no_follow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     }
 }
 
+/// Current wall-clock time on the same clock the kernel uses for file modification times.
+/// On Linux, inode mtimes use `CLOCK_REALTIME_COARSE`, which lags `SystemTime::now()`
+/// (`CLOCK_REALTIME`) by up to one timer tick; reading the coarse clock avoids treating
+/// directories and files created right after a timestamp as older than it.
+pub fn fs_now() -> SystemTime {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is valid writable storage for `clock_gettime`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return UNIX_EPOCH + Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    SystemTime::now()
+}
+
 pub fn unix_nanos(time: SystemTime) -> Option<u64> {
     u64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()
 }

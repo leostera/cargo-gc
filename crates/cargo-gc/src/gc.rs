@@ -115,10 +115,13 @@ pub fn collect_profile(profile: &Path, run: Option<&RunEvidence>, settings: Sett
     let locked = cargo_locks.is_some();
     let looked_at = SystemTime::now();
     let disk = scan_disk(profile)?;
-    let scope = recompiled_since(&disk, run.and(state.observed_at));
+    // If the system clock stepped backwards since the last run, a future `observed_at` cannot
+    // bound recent writes: fall back to a full object scan and `run.started_at`.
+    let observed_at = state.observed_at.filter(|&observed| observed <= looked_at);
+    let scope = recompiled_since(&disk, run.and(observed_at));
     let prior_sizes = (!locked).then(|| state.sizes.clone());
     let Plan { mut removals, superseded, checked, outdated_dependents } =
-        state.observe_and_plan(profile, &disk, run, settings.retention, objects_scope(&scope))?;
+        state.observe_and_plan(profile, &disk, run, observed_at, settings.retention, objects_scope(&scope))?;
     let generation = state.store.generation();
     let report = |removals, superseded, kept, busy, warnings| Report {
         profile: profile.into(),
@@ -180,10 +183,12 @@ fn dry_run(profile: &Path, gc_dir: &GcDir, run: Option<&RunEvidence>, retention:
     let _state_lock = if gc_dir.exists() { Some(gc_dir.lock()?) } else { None };
     let mut warnings = Vec::new();
     let mut state = load_state(gc_dir, &mut warnings);
+    let looked_at = SystemTime::now();
     let disk = scan_disk(profile)?;
-    let scope = recompiled_since(&disk, run.and(state.observed_at));
+    let observed_at = state.observed_at.filter(|&observed| observed <= looked_at);
+    let scope = recompiled_since(&disk, run.and(observed_at));
     let Plan { removals, superseded, .. } =
-        state.observe_and_plan(profile, &disk, run, retention, objects_scope(&scope))?;
+        state.observe_and_plan(profile, &disk, run, observed_at, retention, objects_scope(&scope))?;
     Ok(Report {
         profile: profile.into(),
         generation: state.store.generation(),
@@ -254,10 +259,11 @@ impl State {
         profile: &Path,
         disk: &BTreeMap<ArtifactId, DiskArtifact>,
         run: Option<&RunEvidence>,
+        observed_at: Option<SystemTime>,
         retention: Retention,
         scope: objects::Scope<'_>,
     ) -> io::Result<Plan> {
-        let observation = observe(disk, run, self.observed_at);
+        let observation = observe(disk, run, observed_at);
         self.store.observe(&observation, ArtifactId::starts_generation);
         self.sizes.retain(|artifact, _| disk.contains_key(artifact));
         self.packages.retain(|unit, _| disk.contains_key(&ArtifactId::Unit(unit.clone())));
@@ -1595,5 +1601,4 @@ mod tests {
         assert!(!old_obj.exists(), "superseded object was missed after backward clock skew");
         assert!(cur_obj.exists(), "current object must remain");
     }
-
 }

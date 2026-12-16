@@ -64,7 +64,7 @@ impl CargoRun {
 
 /// Runs `cargo <args>`.
 pub fn run(args: &[OsString]) -> io::Result<CargoRun> {
-    let started_at = SystemTime::now();
+    let started_at = crate::state::fs_now();
     let LogSetting { echo, cargo_log } = cargo_log_setting(std::env::var_os("CARGO_LOG"));
     let mut command = Command::new(cargo_program(args));
     command.args(args).env("CARGO_LOG", cargo_log);
