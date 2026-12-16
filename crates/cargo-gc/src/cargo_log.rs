@@ -170,11 +170,15 @@ impl LogFilter {
         match held {
             Held::Log => {
                 self.end_chain(out);
-                if let Some(unit) = logged_unit(&self.line) {
-                    self.units.push(unit);
-                }
-                if starts_error(&self.line) {
-                    self.chain = ErrorChain::Blank;
+                if is_fingerprint_log(&self.line) {
+                    if let Some(unit) = logged_unit(&self.line) {
+                        self.units.push(unit);
+                    }
+                    if starts_error(&self.line) {
+                        self.chain = ErrorChain::Blank;
+                    }
+                } else {
+                    self.emit(&self.line, out);
                 }
             }
             Held::Continuation => self.chain = next_in_chain(self.chain, &self.line),
@@ -221,6 +225,14 @@ enum Kind {
     Held(Held),
     Other,
     Undecided,
+}
+
+/// Whether a complete log line came from one of the Cargo fingerprint modules cargo-gc asked for.
+fn is_fingerprint_log(line: &[u8]) -> bool {
+    without_ansi(line).is_some_and(|visible| {
+        find(&visible, b"cargo::compiler::fingerprint:").is_some()
+            || find(&visible, b"cargo::core::compiler::fingerprint:").is_some()
+    })
 }
 
 /// Whether a complete log line is the `err:` event, which goes on with an error.
