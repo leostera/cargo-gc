@@ -572,6 +572,47 @@ mod tests {
     }
 
     #[test]
+    fn blank_line_after_cause_free_error_log_passes_through() {
+        let err_only = "   0.022972583s  INFO prepare_target{force=false}: cargo::compiler::fingerprint:     err: fingerprint is stale\n";
+        let user = "\n   Compiling app v0.1.0 (/work/app)\n";
+        let input = format!("{err_only}{user}");
+
+        let (whole_out, _) = filter_all(Echo::Strip, &input);
+        assert_eq!(String::from_utf8(whole_out).unwrap(), user);
+
+        let one_byte: Vec<&[u8]> = input.as_bytes().chunks(1).collect();
+        let (chunked_out, _) = filter_chunks(Echo::Strip, &one_byte);
+        assert_eq!(String::from_utf8(chunked_out).unwrap(), user);
+    }
+
+    #[test]
+    fn carriage_return_in_non_cargo_log_line_flushes_immediately_and_survives_following_cargo_log() {
+        let progress = "   0.500s INFO downloading 50%\r";
+        let mut filter = LogFilter::new(Echo::Strip);
+        let mut out = Vec::new();
+        filter.feed(progress.as_bytes(), &mut out);
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            progress,
+            "non-Cargo \\r progress line must flush immediately without waiting for \\n"
+        );
+
+        // A Cargo fingerprint log arriving right after `\r` must still be stripped and parsed
+        // without swallowing the user's progress line.
+        filter.feed(PLAIN.as_bytes(), &mut out);
+        filter.finish(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), progress);
+        assert_eq!(filter.units().len(), 1);
+
+        // And a CRLF-terminated Cargo fingerprint log must still be stripped completely with no
+        // stray `\n`.
+        let crlf_plain = format!("{}\r\n", PLAIN.trim_end_matches('\n'));
+        let (crlf_out, crlf_units) = filter_all(Echo::Strip, &crlf_plain);
+        assert!(crlf_out.is_empty(), "CRLF Cargo log leaked {:?}", String::from_utf8_lossy(&crlf_out));
+        assert_eq!(crlf_units.len(), 1);
+    }
+
+    #[test]
     fn non_cargo_tracing_uptime_logs_pass_through_unchanged() {
         let user_plain = "   0.145231000s  INFO my_app::server: listening on 127.0.0.1:8080\n";
         let user_colored = "\x1b[2m   1.234567890s\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mmy_app::db\x1b[0m\x1b[2m:\x1b[0m connection refused\n";
