@@ -1238,6 +1238,88 @@ mod tests {
         cargo.join().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn partial_outdated_removal_keeps_root_witness_so_dependents_are_not_orphaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let lockfile = dir.path().join("Cargo.lock");
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        let write_lock = |dep_ver: &str| {
+            fs::write(
+                &lockfile,
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"a_dep\"\nversion = \"{dep_ver}\"\n\n[[package]]\nname = \"m_lib\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"z_app\"\nversion = \"0.1.0\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_lock("0.1.0");
+
+        let le_hex = |v: u64| v.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let write_unit = |pkg: &str, hash: &str, fp: u64, deps: &[u64]| {
+            let fp_dir = profile.join("build").join(pkg).join(hash).join("fingerprint");
+            let out_dir = profile.join("build").join(pkg).join(hash).join("out");
+            fs::create_dir_all(&fp_dir).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::write(fp_dir.join(format!("lib-{pkg}")), le_hex(fp)).unwrap();
+            let deps_json: Vec<String> = deps.iter().map(|d| format!("[1,\"d\",false,{d}]")).collect();
+            fs::write(
+                fp_dir.join(format!("lib-{pkg}.json")),
+                format!(r#"{{"rustc":7,"deps":[{}]}}"#, deps_json.join(",")),
+            )
+            .unwrap();
+            fs::write(fp_dir.join("invoked.timestamp"), b"").unwrap();
+            fs::write(out_dir.join(format!("lib{pkg}.rlib")), b"x").unwrap();
+            UnitId { layout: layout::Layout::Split, package: pkg.into(), hash: layout::UnitHash::parse(hash).unwrap() }
+        };
+
+        let dep_old = write_unit("a_dep", "1111111111111111", 100, &[]);
+        let lib_old = write_unit("m_lib", "2222222222222222", 200, &[100]);
+        let app_old = write_unit("z_app", "3333333333333333", 300, &[200]);
+
+        let settings = Settings { retention: Retention::default(), dry_run: false };
+        let run_v1 = RunEvidence {
+            used: BTreeSet::from([
+                ArtifactId::Unit(dep_old.clone()),
+                ArtifactId::Unit(lib_old.clone()),
+                ArtifactId::Unit(app_old.clone()),
+            ]),
+            packages: BTreeMap::from([
+                (dep_old.clone(), PackageVersion { name: "a_dep".into(), version: "0.1.0".into() }),
+                (lib_old.clone(), PackageVersion { name: "m_lib".into(), version: "0.1.0".into() }),
+                (app_old.clone(), PackageVersion { name: "z_app".into(), version: "0.1.0".into() }),
+            ]),
+            lockfiles: BTreeSet::from([lockfile.clone()]),
+            started_at: SystemTime::now(),
+        };
+        collect_profile(&profile, Some(&run_v1), settings).unwrap();
+
+        // Bump `a_dep` to 0.2.0 (`m_lib` and `z_app` stay 0.1.0) and transiently block moving `z_app`.
+        write_lock("0.2.0");
+        let app_pkg_dir = profile.join("build/z_app");
+        fs::set_permissions(&app_pkg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = collect_profile(&profile, None, settings).unwrap();
+        fs::set_permissions(&app_pkg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if blocked.warnings.is_empty() {
+            // Running as root ignores 0o555.
+            return;
+        }
+        assert!(profile.join("build/z_app/3333333333333333").is_dir());
+
+        // Once the transient error clears, retrying collection must still remove `z_app` and its
+        // chain instead of having orphaned them by deleting `a_dep` first.
+        collect_profile(&profile, None, settings).unwrap();
+        assert!(!profile.join("build/a_dep/1111111111111111").exists());
+        assert!(!profile.join("build/m_lib/2222222222222222").exists());
+        assert!(
+            !profile.join("build/z_app/3333333333333333").exists(),
+            "z_app was permanently orphaned after its outdated dependency was deleted first"
+        );
+    }
+
+
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
         let dir = tempfile::tempdir().unwrap();
