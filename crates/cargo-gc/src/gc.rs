@@ -963,6 +963,96 @@ mod tests {
         assert!(new_obj.is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn outdated_unit_spared_as_used_is_still_collected_on_the_next_run() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let set_mtime = |path: &Path, time: SystemTime| {
+            let dur = time.duration_since(UNIX_EPOCH).unwrap();
+            let ts =
+                libc::timespec { tv_sec: dur.as_secs() as libc::time_t, tv_nsec: dur.subsec_nanos() as libc::c_long };
+            let times = [ts, ts];
+            let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid nul-terminated path and two-element timespec array.
+            let rc =
+                unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+            assert_eq!(rc, 0);
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let lockfile = dir.path().join("Cargo.lock");
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::write(profile.join(".cargo-lock"), b"").unwrap();
+        fs::write(&lockfile, "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let write_unit = |hash: &str, fp_hash: &str, mtime: SystemTime| {
+            let fp_dir = profile.join("build/dep").join(hash).join("fingerprint");
+            let out_dir = profile.join("build/dep").join(hash).join("out");
+            fs::create_dir_all(&fp_dir).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            fs::write(fp_dir.join("lib-dep"), fp_hash).unwrap();
+            fs::write(fp_dir.join("lib-dep.json"), r#"{"rustc":7,"deps":[]}"#).unwrap();
+            let ts = fp_dir.join("invoked.timestamp");
+            fs::write(&ts, b"").unwrap();
+            set_mtime(&ts, mtime);
+            fs::write(out_dir.join("libdep.rlib"), b"x").unwrap();
+        };
+
+        let u0 = UnitId {
+            layout: layout::Layout::Split,
+            package: "dep".into(),
+            hash: layout::UnitHash::parse("0123456789abcdef").unwrap(),
+        };
+        let u1 = UnitId {
+            layout: layout::Layout::Split,
+            package: "dep".into(),
+            hash: layout::UnitHash::parse("fedcba9876543210").unwrap(),
+        };
+        let settings = Settings { retention: Retention::default(), dry_run: false };
+
+        // 1. Track dep v0.1.0 (`u0`).
+        let t0 = SystemTime::now() - Duration::from_secs(60);
+        write_unit(u0.hash.as_str(), "0100000000000000", t0);
+        let run_v1 = RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(u0.clone())]),
+            packages: BTreeMap::from([(u0.clone(), PackageVersion { name: "dep".into(), version: "0.1.0".into() })]),
+            lockfiles: BTreeSet::from([lockfile.clone()]),
+            started_at: t0,
+        };
+        collect_profile(&profile, Some(&run_v1), settings).unwrap();
+
+        // 2. External build touches `u0`, then Cargo.lock moves to dep v0.2.0.
+        let t1 = SystemTime::now();
+        write_unit(u0.hash.as_str(), "0100000000000000", t1);
+        fs::write(&lockfile, "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.2.0\"\n").unwrap();
+
+        // 3. First build on v0.2.0 spares `u0` because it was written since `observed_at`.
+        let t2 = SystemTime::now();
+        write_unit(u1.hash.as_str(), "0200000000000000", t2);
+        let run_v2 = RunEvidence {
+            used: BTreeSet::from([ArtifactId::Unit(u1.clone())]),
+            packages: BTreeMap::from([(u1.clone(), PackageVersion { name: "dep".into(), version: "0.2.0".into() })]),
+            lockfiles: BTreeSet::from([lockfile.clone()]),
+            started_at: t2,
+        };
+        while SystemTime::now() <= t2 {
+            std::hint::spin_loop();
+        }
+        collect_profile(&profile, Some(&run_v2), settings).unwrap();
+        assert!(profile.join("build/dep").join(u0.hash.as_str()).is_dir(), "spared while recently written");
+
+        // 4. On the next run, `u0` is no longer in `used` and must be collected as outdated
+        //    rather than skipped by a stale `outdated_checked` digest.
+        let next = collect_profile(&profile, None, settings).unwrap();
+        assert!(!profile.join("build/dep").join(u0.hash.as_str()).exists(), "outdated unit stuck: {next:?}");
+        assert!(profile.join("build/dep").join(u1.hash.as_str()).is_dir());
+    }
+
+
     #[test]
     fn a_lock_file_that_is_gone_stops_counting() {
         let dir = tempfile::tempdir().unwrap();
